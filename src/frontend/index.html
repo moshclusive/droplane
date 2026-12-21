@@ -1,0 +1,923 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>DropLane</title>
+  <link rel="manifest" href="/manifest.json?v=19" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=19" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png?v=19" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=19" />
+  <link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png?v=19" />
+  <link rel="shortcut icon" href="/favicon.ico?v=19" />
+  <meta name="theme-color" content="#00bae5" />
+  <link rel="stylesheet" href="/style.css?v=21" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Sidebar (PC) / Bottom Nav (Mobile) -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <img src="/icon.svg?v=14" alt="" width="28" height="28" />
+        </div>
+        <div>
+          <div class="brand-title">DropLane</div>
+          <span class="brand-sub" id="conn-badge">Ready</span>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="nav-list"></nav>
+
+      <div class="sidebar-footer host-only" id="sidebar-qr-wrap">
+        <button type="button" class="btn-connect-side" id="btn-open-qr">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6" y="2" width="12" height="20" rx="2.5"/>
+            <line x1="11" y1="18" x2="13" y2="18"/>
+          </svg>
+          Connect Phone
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-area" id="main-area">
+      <!-- Mobile Compact Header -->
+      <div class="mobile-top-bar phone-only" id="mobile-top-bar">
+        <div class="mobile-top-left">
+          <div class="brand-icon small" aria-hidden="true">
+            <img src="/icon.svg?v=14" alt="" width="22" height="22" />
+          </div>
+          <div>
+            <div class="mobile-pc-name" id="mobile-pc-name">DropLane</div>
+            <div class="mobile-pc-sub"><span class="status-dot online" id="mobile-status-dot"></span> <span id="mobile-pc-sub">Connected</span></div>
+          </div>
+        </div>
+        <div class="mobile-top-actions">
+          <button type="button" class="icon-btn mobile-top-icon" id="btn-rename-phone" title="Rename this phone" aria-label="Rename this phone">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          </button>
+          <button type="button" class="icon-btn mobile-top-icon primary" id="btn-save-pc" title="Add to Home screen / Install app" aria-label="Add to Home screen or install app">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Live Auto-Shutdown Status Banner (Visible when timer started from App) -->
+      <div class="shutdown-banner" id="shutdown-banner" hidden>
+        <div class="shutdown-banner-left">
+          <span class="status-dot warn"></span>
+          <span id="shutdown-banner-txt">Auto-Shutdown ON</span>
+        </div>
+        <button type="button" class="btn-pill btn-soft btn-xs" id="btn-cancel-shutdown">Cancel</button>
+      </div>
+
+      <!-- Pending First-Time Device Connection Approvals -->
+      <div id="pending-approvals" hidden></div>
+
+      <!-- Live Wireless Audio Status Banner -->
+      <div class="audio-banner" id="audio-banner" hidden>
+        <div class="shutdown-banner-left">
+          <span class="status-dot online"></span>
+          <span id="audio-banner-txt">Wireless Audio Active</span>
+        </div>
+        <button type="button" class="btn-pill btn-soft btn-xs" id="btn-stop-audio">Stop</button>
+      </div>
+
+      <!-- ACTIVE TRANSFER SESSION VIEW (LocalSend-style Progress Screen for PC & Mobile) -->
+      <section class="view view-session" id="view-transfer-session" hidden>
+        <div class="session-head">
+          <div>
+            <h2 class="session-title" id="session-title">Sending files</h2>
+            <p class="card-meta mono-inline" id="session-sub"></p>
+          </div>
+        </div>
+
+        <div class="session-list" id="session-list"></div>
+
+        <div class="session-footer-card" id="session-footer-card">
+          <div class="session-footer-top">
+            <strong class="session-status-label" id="session-status-label">Total progress</strong>
+            <span class="card-meta" id="session-summary-meta">0 / 0</span>
+          </div>
+          <div class="progress-track lg">
+            <div class="progress-fill" id="session-bar" style="width:0%"></div>
+          </div>
+          <canvas id="session-speed-graph" class="speed-graph" width="600" height="64" hidden></canvas>
+          <div class="session-details" id="session-details" hidden></div>
+          <div class="session-footer-actions">
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button type="button" class="btn-text btn-xs" id="btn-session-advanced">Details</button>
+              <button type="button" class="btn-text btn-xs" id="btn-session-graph">Speed Graph</button>
+            </div>
+            <div class="session-btn-group">
+              <button type="button" class="btn-pill btn-soft" id="btn-session-open" hidden>Open File</button>
+              <button type="button" class="btn-pill btn-soft" id="btn-session-folder" hidden>Open Folder</button>
+              <button type="button" class="btn-pill btn-soft" id="btn-session-cancel">✕ Cancel</button>
+              <button type="button" class="btn-pill btn-primary" id="btn-session-done" hidden>✓ Done</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: SEND (PC Host — Clean Modern Drop Deck + Devices Hub) -->
+      <section class="view send-stage" id="view-send" hidden>
+        <div class="send-deck" id="pc-selection-card">
+          <!-- Empty State Dropzone Canvas -->
+          <div class="deck-dropzone" id="pc-picker-empty">
+            <div class="deck-hero-row">
+              <div class="deck-orbit" aria-hidden="true">
+                <div class="deck-orbit-core">
+                  <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                </div>
+              </div>
+              <div class="deck-hero-text">
+                <h2 class="deck-title">Drop files anywhere</h2>
+                <p class="deck-sub" id="sel-meta">Drag &amp; drop files or folders here, or pick below</p>
+              </div>
+            </div>
+
+            <div class="deck-actions-grid">
+              <button type="button" class="deck-action primary" id="btn-hero-files">
+                <span class="deck-act-ico">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
+                </span>
+                <span class="deck-act-meta">
+                  <strong>Add Files</strong>
+                  <small>Any file type</small>
+                </span>
+              </button>
+              <button type="button" class="deck-action" id="btn-hero-folder">
+                <span class="deck-act-ico teal">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                </span>
+                <span class="deck-act-meta">
+                  <strong>Add Folder</strong>
+                  <small>Keep structure</small>
+                </span>
+              </button>
+              <button type="button" class="deck-action" id="btn-hero-paste">
+                <span class="deck-act-ico indigo">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
+                </span>
+                <span class="deck-act-meta">
+                  <strong>Paste</strong>
+                  <small>Clipboard / Ctrl+V</small>
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Selected Files Queue Strip (shown when >=1 item is selected) -->
+          <div class="deck-filled" id="pc-picker-filled" hidden>
+            <div class="deck-filled-head">
+              <div class="deck-filled-left">
+                <span class="deck-ready-dot"></span>
+                <div>
+                  <h2 class="deck-filled-title">Ready to send</h2>
+                  <p class="deck-sub" id="sel-meta-filled">0 files selected</p>
+                </div>
+              </div>
+              <div class="deck-filled-actions">
+                <button type="button" class="btn-pill btn-soft btn-xs" id="btn-sel-folder">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                  Folder
+                </button>
+                <button type="button" class="btn-pill btn-primary btn-xs" id="btn-sel-files">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+                  Files
+                </button>
+                <button type="button" class="btn-pill btn-cancel-send btn-xs" id="btn-clear-sel" hidden title="Clear selected files">✕ Clear</button>
+              </div>
+            </div>
+            <div class="sel-tiles" id="sel-tiles"></div>
+          </div>
+        </div>
+
+        <div class="send-devices-hub">
+          <div class="hub-head">
+            <div class="hub-title-wrap">
+              <h3 class="hub-title">Devices</h3>
+              <span class="hub-count-chip" id="send-dev-count">0</span>
+            </div>
+            <div class="head-actions">
+              <button type="button" class="btn-pill btn-soft btn-xs" id="btn-add-peer" title="Connect to another PC on LAN or Internet">+ Add PC</button>
+              <button type="button" class="btn-pill btn-soft btn-xs" id="btn-refresh-devs" title="Scan Wi-Fi for phones">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
+                Scan
+              </button>
+              <button type="button" class="icon-btn hub-qr-btn" id="btn-qr-inline" title="Connect Phone">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="11" y1="18" x2="13" y2="18"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="device-list" id="device-list"></div>
+          <div class="device-list" id="peer-list" style="margin-top:10px;" hidden></div>
+          <div class="card" id="phone-loc-card" hidden></div>
+        </div>
+      </section>
+
+      <!-- TAB: RECEIVE (PC Host — Clean Centered Stage) -->
+      <section class="view recv-center-stage" id="view-receive" hidden>
+        <div class="recv-aura" id="recv-aura" aria-hidden="true">
+          <div class="recv-aura-inner">
+            <img src="/icon.svg?v=14" alt="" width="54" height="54" />
+          </div>
+        </div>
+
+        <div class="recv-center-meta">
+          <h2 class="recv-hero-title" id="recv-pc-name">PC</h2>
+          <div class="recv-pill-row">
+            <span class="badge-chip" id="recv-ip-pill">LAN</span>
+            <span class="badge-chip" id="recv-state-pill">Ready to receive</span>
+            <span class="badge-chip" id="recv-battery-pill" hidden>🔋 -%</span>
+          </div>
+          <p class="card-meta mono-inline" id="recv-save-path" style="margin-top:6px;"></p>
+        </div>
+
+        <div class="recv-center-actions">
+          <button type="button" class="btn-pill btn-soft" id="btn-open-save-dir">Open Folder</button>
+          <button type="button" class="btn-pill btn-soft" id="btn-recv-pause">⏸ Pause Receiving</button>
+          <button type="button" class="btn-pill btn-primary" id="btn-recv-qr">Connect</button>
+        </div>
+      </section>
+
+      <!-- TAB: PHONE SEND (Mobile Client) -->
+      <section class="view" id="view-phone-send" hidden>
+        <input type="file" id="phone-file-input" class="offscreen-input" multiple />
+        <input type="file" id="phone-photo-input" class="offscreen-input" accept="image/*,video/*" multiple />
+        <input type="file" id="phone-camera-input" class="offscreen-input" accept="image/*" capture="environment" />
+        <input type="file" id="phone-folder-input" class="offscreen-input" webkitdirectory directory multiple />
+
+        <div class="card phone-send-card">
+          <div class="card-head" style="margin-bottom:12px;">
+            <div>
+              <h2 class="card-title">Send to PC</h2>
+              <p class="card-meta" id="phone-sel-sub">Choose what to share — it arrives on your PC instantly</p>
+            </div>
+          </div>
+
+          <div class="pick-grid-6">
+            <label for="phone-file-input" class="pick-tile primary" id="btn-phone-files">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+              <span>Files</span>
+            </label>
+            <label for="phone-photo-input" class="pick-tile" id="btn-phone-photos">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+              <span>Gallery</span>
+            </label>
+            <label for="phone-camera-input" class="pick-tile" id="btn-phone-camera">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+              <span>Camera</span>
+            </label>
+            <label for="phone-folder-input" class="pick-tile" id="btn-phone-folder">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+              <span>Folder</span>
+            </label>
+            <button type="button" class="pick-tile" id="btn-phone-paste">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
+              <span>Paste</span>
+            </button>
+            <button type="button" class="pick-tile" id="btn-phone-text">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="14" y2="12"/><line x1="4" y1="17" x2="10" y2="17"/></svg>
+              <span>Message</span>
+            </button>
+          </div>
+
+          <div id="phone-text-box" class="inline-composer" hidden>
+            <textarea id="phone-text-input" rows="2" class="input-sm" placeholder="Write a message or paste a link…"></textarea>
+            <div style="display:flex;gap:8px;justify-content:flex-end;">
+              <button type="button" class="btn-pill btn-soft btn-xs" id="btn-phone-text-cancel">Cancel</button>
+              <button type="button" class="btn-pill btn-primary btn-xs" id="btn-phone-text-send">Send Message</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-head phone-section-head">
+          <h3>Connected PC</h3>
+        </div>
+        <div class="device-row phone-target-card" id="phone-target-card">
+          <div class="device-left">
+            <div class="device-avatar">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
+            </div>
+            <div>
+              <div class="device-name" id="phone-target-pc">PC</div>
+              <div class="device-meta"><span class="status-dot online"></span> <span id="phone-target-sub">Online • Secure direct transfer</span></div>
+            </div>
+          </div>
+          <span class="badge-chip" id="phone-target-ip">LAN</span>
+        </div>
+
+        <div class="card" id="phone-offline-queue-card" hidden>
+          <div class="card-head" style="margin-bottom:0;">
+            <div>
+              <h3 class="card-title" style="font-size:14px;">Pending Messages</h3>
+              <p class="card-meta" id="phone-queue-meta">0 items waiting to sync</p>
+            </div>
+            <button type="button" class="btn-pill btn-soft btn-xs" id="btn-flush-queue">Send Now</button>
+          </div>
+        </div>
+
+        <div class="card phone-media-card" id="phone-media-remote-card">
+          <div class="card-head" style="margin-bottom:10px;">
+            <div>
+              <h3 class="card-title" style="font-size:14px;">PC Audio &amp; Media Remote</h3>
+              <p class="card-meta">Control YouTube, Facebook videos &amp; PC system volume</p>
+            </div>
+          </div>
+          <div class="remote-grid">
+            <button type="button" class="btn-pill btn-soft" data-media="prev" title="Previous track">⏮ Prev</button>
+            <button type="button" class="btn-pill btn-primary" data-media="play_pause" title="Play or pause">⏯ Play / Pause</button>
+            <button type="button" class="btn-pill btn-soft" data-media="next" title="Next track">Next ⏭</button>
+            <button type="button" class="btn-pill btn-soft" data-media="rewind_10" title="Rewind 10s (YouTube)">⏪ −10s</button>
+            <button type="button" class="btn-pill btn-soft" data-media="stop" title="Stop playback">⏹ Stop</button>
+            <button type="button" class="btn-pill btn-soft" data-media="forward_10" title="Forward 10s (YouTube)">+10s ⏩</button>
+            <button type="button" class="btn-pill btn-soft" data-media="vol_down" title="Volume down">🔉 Vol −</button>
+            <button type="button" class="btn-pill btn-soft" data-media="mute" title="Mute">🔇 Mute</button>
+            <button type="button" class="btn-pill btn-soft" data-media="vol_up" title="Volume up">🔊 Vol +</button>
+            <button type="button" class="btn-pill btn-soft" data-media="speed_down" title="Slower playback">Speed −</button>
+            <button type="button" class="btn-pill btn-soft" data-media="theater" title="Theater mode">Theater</button>
+            <button type="button" class="btn-pill btn-soft" data-media="speed_up" title="Faster playback">Speed +</button>
+            <button type="button" class="btn-pill btn-soft" data-media="fullscreen" title="Toggle fullscreen">⛶ Fullscreen</button>
+            <button type="button" class="btn-pill btn-soft" data-media="captions" title="Toggle captions">CC Captions</button>
+            <button type="button" class="btn-pill btn-soft" data-media="restart_video" title="Restart video">↺ Restart</button>
+          </div>
+          <div class="vol-slider-row">
+            <span class="vol-lbl">PC Volume</span>
+            <input type="range" id="web-pc-volume" min="0" max="100" value="50" />
+            <span class="vol-pct" id="web-pc-volume-pct">50%</span>
+          </div>
+        </div>
+
+        <div class="card pc-power-card" id="phone-power-card">
+          <div class="card-head" style="margin-bottom:8px;">
+            <div>
+              <h3 class="card-title" style="font-size:14px;">PC Quick Controls</h3>
+              <p class="card-meta">Power, display, brightness &amp; handy Windows shortcuts</p>
+            </div>
+            <span class="badge-chip" id="power-timer-chip" hidden></span>
+          </div>
+          <div class="power-grid" id="power-grid">
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="lock">🔒 Lock</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="sleep">🌙 Sleep</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="hibernate">💤 Hibernate</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="monitor_off">🖥 Screen Off</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="brightness_down">🔅 Dim</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="brightness_up">🔆 Bright</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="show_desktop">🪟 Desktop</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="switch_window">⇆ Switch App</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="open_explorer">📁 Explorer</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="task_manager">📊 Task Mgr</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="screenshot">📸 Screenshot</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="keep_awake_on" id="btn-keep-awake-toggle">☕ Keep Awake</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="empty_recycle_bin">🗑 Empty Bin</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="signout">🚪 Sign Out</button>
+            <button type="button" class="btn-pill btn-warn-outline btn-xs" data-power="restart_now">🔄 Restart</button>
+            <button type="button" class="btn-pill btn-danger-outline btn-xs" data-power="shutdown_now">⏻ Shut Down</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="schedule_shutdown">⏱ Schedule Off</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="schedule_restart">⏲ Schedule Restart</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" data-power="cancel_shutdown">✕ Cancel Timer</button>
+          </div>
+          <div class="power-schedule-row" id="power-schedule-row" hidden>
+            <label class="card-meta" for="power-minutes">Minutes</label>
+            <input type="number" id="power-minutes" class="input-sm" min="1" max="360" value="15" style="width:84px;" />
+            <button type="button" class="btn-pill btn-primary btn-xs" id="btn-power-schedule-confirm">Start Timer</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: GALLERY (Media Gallery Grid View for PC-to-Phone & Received Media) -->
+      <section class="view" id="view-gallery" hidden>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Media Gallery</h2>
+              <p class="card-meta" id="gallery-meta">Received photos, videos &amp; files</p>
+            </div>
+            <button type="button" class="btn-pill btn-soft btn-xs" id="btn-gallery-refresh">Refresh</button>
+          </div>
+          <div class="gallery-grid" id="gallery-grid"></div>
+        </div>
+      </section>
+
+      <!-- TAB: PHONE RECEIVE (Mobile Client — Clean Organized Receive UI) -->
+      <section class="view" id="view-phone-receive" hidden>
+        <div class="card phone-recv-hero">
+          <div class="phone-recv-ring">
+            <img src="/icon-192.png?v=18" alt="" width="46" height="46" />
+          </div>
+          <h2 class="phone-recv-name" id="phone-self-name">Phone</h2>
+          <p class="card-meta" style="margin:4px 0 10px;">Ready to receive files &amp; messages from PC</p>
+          <div class="phone-recv-badges">
+            <span class="badge-chip" id="phone-self-ip-badge">#LAN</span>
+            <label class="toggle-chip">
+              <input type="checkbox" id="phone-auto-dl" />
+              <span>Auto-save</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card phone-recv-list-card">
+          <div class="section-head" style="margin:0 0 10px;">
+            <div>
+              <h3 class="card-title" style="font-size:15px;">Incoming Transfers</h3>
+              <p class="card-meta">Tap any received item to download or open</p>
+            </div>
+            <button type="button" class="btn-text" id="btn-clear-offers" hidden>Clear All</button>
+          </div>
+          <div class="offer-list" id="phone-offer-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB: PHONE RULES (Set save location & folder rules directly from phone) -->
+      <section class="view" id="view-phone-settings" hidden>
+        <div class="card settings-card">
+          <div class="settings-group-title">Save Location on PC</div>
+          <p class="card-meta" style="margin-bottom:8px;">Set where files sent from this phone are saved on your PC.</p>
+          <div class="setting-ctrl" style="flex-wrap:wrap;">
+            <input type="text" id="ph-save-dir-input" class="input-sm" style="flex:1;min-width:180px;" placeholder="e.g. C:\Users\You\Downloads\DropLane" />
+            <button type="button" class="btn-pill btn-primary btn-xs" id="ph-btn-save-dir">Set Location</button>
+          </div>
+        </div>
+        <div class="card settings-card">
+          <div class="settings-group-title">Custom Folder Rules</div>
+          <p class="card-meta" style="margin-bottom:8px;">Files are sorted into these folders on the PC by extension.</p>
+          <div id="ph-folder-rules-list" class="rules-list"></div>
+          <div class="setting-ctrl" style="flex-wrap:wrap;margin-top:8px;">
+            <input type="text" id="ph-rule-ext-input" class="input-sm" style="width:90px;" placeholder="ext (pdf)" />
+            <input type="text" id="ph-rule-folder-input" class="input-sm" style="flex:1;min-width:130px;" placeholder="Folder name" />
+            <button type="button" class="btn-pill btn-soft btn-xs" id="ph-btn-add-rule">+ Add Rule</button>
+          </div>
+          <button type="button" class="btn-pill btn-soft btn-xs" id="phone-auto-save-folder" style="margin-top:10px;">Use Smart Folder Presets</button>
+        </div>
+      </section>
+
+      <!-- TAB: CHAT (Messenger-style Persistent Two-Way Text, Any Files, Voice, Pin & Search) -->
+      <section class="view" id="view-chat" hidden>
+        <input type="file" id="chat-file-input" class="offscreen-input" />
+        <div class="card chat-card">
+          <div class="chat-head">
+            <div>
+              <h2 class="card-title">Chat</h2>
+              <p class="card-meta" id="chat-sub">Saved between PC &amp; Phone</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input type="search" id="chat-search" class="input-sm" style="width:150px;padding:5px 10px;" placeholder="Search..." />
+              <button type="button" class="btn-text btn-danger-text" id="btn-clear-clip">Delete All Chat</button>
+            </div>
+          </div>
+          <div class="chat-filter-bar" id="chat-filter-bar"></div>
+          <div class="chat-link-bar" id="chat-link-bar" hidden></div>
+          <div class="chat-pinned-bar" id="chat-pinned-bar" hidden></div>
+          <div class="chat-feed" id="clip-list"></div>
+          <div class="chat-composer">
+            <label for="chat-file-input" class="icon-btn" title="Attach any file in chat" style="cursor:pointer;">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+            </label>
+            <button type="button" class="icon-btn" id="btn-chat-mic" title="Record voice note">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/></svg>
+            </button>
+            <textarea id="clip-input" class="input-sm chat-textarea" rows="1" placeholder="Type or paste message (Shift+Enter for new line)"></textarea>
+            <button type="button" class="chat-send-btn" id="btn-send-clip" title="Send">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: PHONE MESSAGES & ALERTS (PC Host Mirroring) -->
+      <section class="view" id="view-alerts" hidden>
+        <div class="card chat-card">
+          <div class="chat-head">
+            <div>
+              <h2 class="card-title">Phone Messages</h2>
+              <p class="card-meta" id="alerts-subtitle">All phone SMS messages &amp; live app notifications</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <input type="search" id="alerts-search" class="input-sm" style="width:155px;padding:5px 10px;" placeholder="Search messages..." />
+              <button type="button" class="btn-pill btn-soft btn-xs" id="btn-sync-sms" title="Request latest SMS inbox from phone">↻ Sync</button>
+              <button type="button" class="btn-text" id="btn-clear-alerts">Clear</button>
+            </div>
+          </div>
+          <div class="alerts-tabs" id="alerts-tabs">
+            <button type="button" class="filter-chip active" data-alert-tab="sms">All SMS</button>
+            <button type="button" class="filter-chip" data-alert-tab="threads">By Contact</button>
+            <button type="button" class="filter-chip" data-alert-tab="notifs">Live Alerts</button>
+          </div>
+          <div class="alerts-feed" id="alerts-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB: SETTINGS (PC Host — Clean Categorized Cards with Sticky Header) -->
+      <section class="view" id="view-settings" hidden>
+        <div class="settings-sticky-bar" id="settings-sticky-bar">
+          <h2 class="card-title">Settings</h2>
+          <div class="settings-nav-pills" id="settings-nav-pills">
+            <button type="button" class="filter-chip active" data-target="set-sec-general">General</button>
+            <button type="button" class="filter-chip" data-target="set-sec-transfers">Transfers</button>
+            <button type="button" class="filter-chip" data-target="set-sec-phone">Phone &amp; Menu</button>
+            <button type="button" class="filter-chip" data-target="set-sec-network">Network</button>
+          </div>
+        </div>
+        <div class="settings-stack">
+          <div class="card settings-card" id="set-sec-general">
+            <div class="settings-group-title">General &amp; Storage</div>
+            <div class="setting-row">
+              <div class="setting-name">PC Name</div>
+              <div class="setting-ctrl">
+                <input type="text" id="set-device-name" class="input-sm" maxlength="36" />
+                <button type="button" class="btn-pill btn-primary" id="btn-save-name">Save</button>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Save Location</div>
+                <div class="setting-desc mono-inline" id="set-save-dir"></div>
+                <select id="set-recent-folders" class="input-sm" style="margin-top:6px;width:240px;" hidden></select>
+              </div>
+              <button type="button" class="btn-pill btn-soft" id="btn-pick-save-dir">Browse</button>
+            </div>
+            <label class="setting-row clickable" title="Creates a folder named 'DropLane' inside your chosen folder so incoming files don't mix with your other downloads.">
+              <div>
+                <div class="setting-name">Save in "DropLane" Folder <span class="info-tip-badge" title="Example: If you pick Downloads, files are saved inside Downloads\DropLane so they stay neat and easy to find.">?</span></div>
+                <div class="setting-desc">Keep received files organized inside a dedicated DropLane subfolder</div>
+              </div>
+              <input type="checkbox" id="set-use-subfolder" />
+            </label>
+            <label class="setting-row clickable">
+              <div>
+                <div class="setting-name">Run in Background on Startup <button type="button" class="info-icon-btn" data-info="autostart" title="Learn more" aria-label="About Run in Background on Startup">i</button></div>
+                <div class="setting-desc">Receive files from your phone automatically without opening the app window</div>
+              </div>
+              <input type="checkbox" id="set-autostart" />
+            </label>
+          </div>
+
+          <div class="card settings-card" id="set-sec-transfers">
+            <div class="settings-group-title">Transfers &amp; Sorting</div>
+            <label class="setting-row clickable">
+              <div class="setting-name">Auto-Accept</div>
+              <input type="checkbox" id="set-auto-accept" />
+            </label>
+            <label class="setting-row clickable">
+              <div class="setting-name">Skip Duplicates</div>
+              <input type="checkbox" id="set-skip-dupes" />
+            </label>
+            <label class="setting-row clickable">
+              <div class="setting-name">Smart File Sort</div>
+              <input type="checkbox" id="set-smart-sort" />
+            </label>
+            <label class="setting-row clickable">
+              <div class="setting-name">Auto-Extract ZIP</div>
+              <input type="checkbox" id="set-auto-unzip" />
+            </label>
+            <div class="setting-row" style="flex-direction:column;align-items:stretch;gap:10px;">
+              <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                <div>
+                  <div class="setting-name">File Type Sorting Rules</div>
+                  <div class="setting-desc">Route incoming files into tidy folders based on file extension</div>
+                </div>
+                <div class="preset-chips-row">
+                  <button type="button" class="btn-pill btn-soft btn-xs" id="btn-rules-preset">Apply Smart Presets</button>
+                </div>
+              </div>
+              <div id="folder-rules-list" class="rules-list"></div>
+              <div class="rule-builder-row">
+                <input type="text" id="rule-ext-input" class="input-sm rule-ext-box" placeholder="pdf" />
+                <span class="rule-arrow">→</span>
+                <input type="text" id="rule-folder-input" class="input-sm" style="flex:1;min-width:130px;" placeholder="Folder name (e.g. Documents)" />
+                <button type="button" class="btn-pill btn-primary btn-xs" id="btn-add-rule">+ Add Rule</button>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Auto-Delete Old Chat Media</div>
+                <div class="setting-desc">Automatically clean up cached chat files older than this (default: 7 days)</div>
+              </div>
+              <div class="setting-ctrl">
+                <select id="set-chat-retention" class="input-sm" style="width:120px;">
+                  <option value="1">1 day</option>
+                  <option value="3">3 days</option>
+                  <option value="7">7 days</option>
+                  <option value="15">15 days</option>
+                  <option value="30">30 days</option>
+                  <option value="0">Never</option>
+                </select>
+                <button type="button" class="btn-pill btn-soft btn-xs" id="btn-clean-chat-now">Clean Now</button>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div style="min-width:0;flex:1;">
+                <div class="setting-name" style="display:flex;align-items:center;gap:8px;">
+                  Auto Folder Mirror
+                  <span class="mirror-status-pill" id="mirror-status-pill">Off</span>
+                </div>
+                <div class="setting-desc">Automatically keep a chosen PC folder mirrored with your linked phone</div>
+                <div class="setting-desc mono-inline" id="set-mirror-dir" style="margin-top:3px;">No folder selected</div>
+              </div>
+              <div class="setting-ctrl" style="flex-shrink:0;">
+                <button type="button" class="btn-pill btn-soft btn-xs" id="btn-open-mirror-dir" hidden>Open</button>
+                <button type="button" class="btn-pill btn-soft btn-xs" id="btn-pick-mirror-dir">Browse</button>
+                <input type="checkbox" id="set-mirror-enabled" aria-label="Enable Auto Folder Mirror" />
+              </div>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Camera Sync History</div>
+                <div class="setting-desc" id="set-synced-count">No camera photos synced yet</div>
+              </div>
+              <div class="setting-ctrl">
+                <button type="button" class="btn-pill btn-soft btn-xs" id="btn-open-camera-folder">Open Folder</button>
+                <button type="button" class="btn-pill btn-soft btn-xs" id="btn-clear-synced-photos">Reset</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card settings-card" id="set-sec-phone">
+            <div class="settings-group-title">Phone &amp; Right-Click Menu</div>
+            <label class="setting-row clickable">
+              <div>
+                <div class="setting-name">Show Phone Messages &amp; Alerts on PC</div>
+                <div class="setting-desc">Pop up incoming SMS, OTP &amp; app message notifications so you can read them on PC</div>
+              </div>
+              <input type="checkbox" id="set-otp-auto-chat" />
+            </label>
+            <div class="setting-row">
+              <div class="setting-name">Right-Click "Send to"</div>
+              <select id="set-sendto-mode" class="input-sm" style="width:170px;">
+                <option value="device_only">Phone Name Only</option>
+                <option value="droplane_only">DropLane Only</option>
+                <option value="both">Both</option>
+                <option value="off">Off</option>
+              </select>
+            </div>
+            <label class="setting-row clickable">
+              <div class="setting-name">Auto-Open Links</div>
+              <input type="checkbox" id="set-auto-links" />
+            </label>
+            <label class="setting-row clickable">
+              <div>
+                <div class="setting-name">Allow Remote PC Controls</div>
+                <div class="setting-desc">Let your connected phone lock, sleep, restart or run quick shortcuts</div>
+              </div>
+              <input type="checkbox" id="set-remote-power" />
+            </label>
+          </div>
+
+          <div class="card settings-card" id="set-sec-network">
+            <div class="settings-group-title">Network, Internet Link &amp; Appearance</div>
+            <div class="setting-row" style="flex-direction:column;align-items:stretch;gap:10px;">
+              <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                <div>
+                  <div class="setting-name">Internet Tunnel (Different Wi-Fi / Different Houses) <button type="button" class="info-icon-btn" data-info="tunnel" title="What is this?" aria-label="About Internet Tunnel">i</button></div>
+                  <div class="setting-desc">Private encrypted link so devices on any Wi-Fi or mobile data can connect</div>
+                </div>
+                <span class="mirror-status-pill" id="set-tunnel-pill">Stopped</span>
+              </div>
+              <div class="tunnel-box" id="set-tunnel-box">
+                <div class="setting-ctrl" style="flex-wrap:wrap;">
+                  <button type="button" class="btn-pill btn-primary btn-xs" id="btn-tunnel-start">Start Internet Link</button>
+                  <button type="button" class="btn-pill btn-soft btn-xs" id="btn-tunnel-stop" hidden>Stop Link</button>
+                  <button type="button" class="btn-pill btn-soft btn-xs" id="btn-tunnel-install" hidden>Install Tunnel Helper</button>
+                  <button type="button" class="btn-pill btn-soft btn-xs" id="btn-tunnel-copy" hidden>Copy Invite Link</button>
+                  <button type="button" class="btn-text btn-xs" id="btn-tunnel-rotate" hidden>New Key</button>
+                </div>
+                <div class="card-meta mono-inline" id="set-tunnel-url" style="margin-top:6px;" hidden></div>
+              </div>
+            </div>
+            <div class="setting-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+              <div>
+                <div class="setting-name">Custom Remote Address (Tailscale / ZeroTier / Domain) <button type="button" class="info-icon-btn" data-info="remote_addr" title="What is this?" aria-label="About Custom Remote Address">i</button></div>
+                <div class="setting-desc">Optional: paste your own VPN IP or domain address</div>
+              </div>
+              <div class="setting-ctrl" style="flex-wrap:wrap;">
+                <input type="text" id="set-remote-url" class="input-sm" style="flex:1;min-width:200px;" placeholder="http://100.x.y.z:4747 or https://your-link" />
+                <button type="button" class="btn-pill btn-primary btn-xs" id="btn-save-remote-url">Save</button>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-name">Mobile Hotspot Boost</div>
+              <button type="button" class="btn-pill btn-soft" id="btn-open-hotspot">Open</button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Firewall Access (4747) <button type="button" class="info-icon-btn" data-info="firewall" title="What is this?" aria-label="About Firewall Access">i</button></div>
+                <div class="setting-desc">Allow DropLane through Windows Firewall if devices can't connect on Wi-Fi</div>
+              </div>
+              <button type="button" class="btn-pill btn-soft" id="btn-allow-fw">Allow</button>
+            </div>
+            <div class="setting-row">
+              <div class="setting-name">Theme</div>
+              <button type="button" class="icon-btn" id="btn-toggle-theme" title="Switch theme" aria-label="Switch theme"></button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Connect Phone Modal (QR + Search Wi-Fi) -->
+  <div class="modal-backdrop" id="qr-modal" hidden>
+    <div class="modal-box qr-modal-box">
+      <div class="modal-head">
+        <h3>Connect Phone</h3>
+        <button type="button" class="icon-btn" id="btn-close-qr">✕</button>
+      </div>
+      <div class="conn-tabs">
+        <button type="button" class="filter-chip active" id="tab-conn-qr">QR Code</button>
+        <button type="button" class="filter-chip" id="tab-conn-search">Search Wi-Fi</button>
+        <button type="button" class="filter-chip" id="tab-conn-remote">Remote / Internet</button>
+      </div>
+      <div id="conn-qr-pane">
+        <div class="qr-ip-list" id="qr-ip-list" hidden></div>
+        <div class="qr-frame" id="qr-svg-box"></div>
+        <div class="qr-url-row">
+          <input type="text" readonly id="qr-url-input" class="input-mono" />
+          <button type="button" class="btn-pill btn-primary" id="btn-copy-qr">Copy</button>
+        </div>
+        <div style="margin-top:10px;display:flex;justify-content:center;gap:12px;flex-wrap:wrap;">
+          <button type="button" class="btn-text btn-xs" id="btn-qr-apk">Switch QR to Android APK Download</button>
+          <button type="button" class="btn-text btn-xs host-only" id="btn-qr-hotspot">Hotspot Settings</button>
+        </div>
+      </div>
+      <div id="conn-search-pane" hidden>
+        <button type="button" class="btn-pill btn-primary" id="btn-conn-scan" style="width:100%;margin-bottom:10px;">Search Nearby Phones</button>
+        <div id="conn-found-list" class="transfer-list" style="max-height:220px;overflow-y:auto;"></div>
+      </div>
+      <div id="conn-remote-pane" hidden>
+        <p class="card-meta" style="margin-bottom:10px;">
+          Connect devices across <strong>different Wi-Fi networks or houses</strong> using a 1-click encrypted Internet Link (Cloudflare Tunnel), Tailscale, or a custom address.
+        </p>
+        <div class="tunnel-box" style="margin-bottom:12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+            <strong style="font-size:13px;">1-Click Internet Link <button type="button" class="info-icon-btn" data-info="tunnel" title="What is this?" aria-label="About Internet Link">i</button></strong>
+            <span class="mirror-status-pill" id="qr-tunnel-pill">Stopped</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn-pill btn-primary btn-xs" id="btn-qr-tunnel-start">Start Link</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" id="btn-qr-tunnel-stop" hidden>Stop</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" id="btn-qr-tunnel-install" hidden>Download Helper</button>
+            <button type="button" class="btn-pill btn-soft btn-xs" id="btn-qr-tunnel-copy" hidden>Copy Invite</button>
+          </div>
+          <p class="card-meta mono-inline" id="qr-tunnel-url" style="margin-top:6px;" hidden></p>
+        </div>
+        <div class="qr-url-row" style="margin-bottom:8px;">
+          <input type="text" id="qr-remote-url-input" class="input-mono" placeholder="http://100.x.y.z:4747 or https://..." />
+          <button type="button" class="btn-pill btn-primary" id="btn-save-qr-remote">Save &amp; QR</button>
+        </div>
+        <p class="card-meta" id="qr-remote-hint">Scan the QR or paste this private invite link into DropLane on any phone or PC.</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Phone Storage Explorer Modal (Host PC when Android APK connected) -->
+  <div class="modal-backdrop" id="phone-files-modal" hidden>
+    <div class="modal-box" style="max-width:620px;max-height:82vh;display:flex;flex-direction:column;">
+      <div class="modal-head">
+        <div>
+          <h3 id="pf-title">Phone Storage</h3>
+          <p class="card-meta mono-inline" id="pf-path">/</p>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button type="button" class="btn-pill btn-soft btn-xs" id="btn-pf-up" hidden>Back</button>
+          <button type="button" class="icon-btn" id="btn-close-pf">✕</button>
+        </div>
+      </div>
+      <div id="pf-list" class="transfer-list" style="overflow-y:auto;margin-top:8px;"></div>
+    </div>
+  </div>
+
+  <!-- File Preview Modal -->
+  <div class="modal-backdrop" id="preview-modal" hidden>
+    <div class="modal-box" style="max-width:680px;">
+      <div class="modal-head">
+        <h3 id="prev-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Preview</h3>
+        <button type="button" class="icon-btn" id="btn-close-prev">✕</button>
+      </div>
+      <div id="prev-body" class="prev-body"></div>
+    </div>
+  </div>
+
+  <!-- Add Home Screen Shortcut Sheet (Phone) -->
+  <div class="modal-backdrop" id="save-pc-modal" hidden>
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3>Home Screen Shortcut</h3>
+        <button type="button" class="icon-btn" id="btn-close-save-pc">✕</button>
+      </div>
+      <div class="shortcut-steps">
+        <div class="step-line"><span class="step-num">1</span><span>Tap <strong>⋮</strong> menu in browser top-right</span></div>
+        <div class="step-line"><span class="step-num">2</span><span>Tap <strong>Add to Home screen</strong> → <strong>Add</strong></span></div>
+      </div>
+      <div class="modal-actions" style="margin-top:14px;">
+        <button type="button" class="btn-pill btn-primary" id="btn-pwa-install" hidden>Install App</button>
+        <button type="button" class="btn-pill btn-soft" id="btn-copy-pc-url" style="flex:1;">Copy Link</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add Remote PC / Peer Modal (PC <-> PC across LAN or Internet) -->
+  <div class="modal-backdrop" id="peer-modal" hidden>
+    <div class="modal-box" style="max-width:420px;">
+      <div class="modal-head">
+        <h3>Connect Another PC</h3>
+        <button type="button" class="icon-btn" id="btn-close-peer">✕</button>
+      </div>
+      <p class="card-meta" style="margin-bottom:10px;">Paste the other PC's DropLane LAN IP, Tailscale IP, or Internet Invite Link to send files PC ↔ PC.</p>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <input type="text" id="peer-name-input" class="input-sm" style="width:100%;" placeholder="PC name (e.g. Home Desktop)" />
+        <input type="text" id="peer-url-input" class="input-mono" style="width:100%;" placeholder="https://xxx.trycloudflare.com/?key=..." />
+      </div>
+      <div class="recv-done-actions" style="margin-top:14px;">
+        <button type="button" class="btn-pill btn-soft btn-xs" id="btn-peer-cancel">Cancel</button>
+        <button type="button" class="btn-pill btn-primary btn-xs" id="btn-peer-save">Save PC</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Incoming Received File Prompt (PC) — stays centered until user acts -->
+  <div class="modal-backdrop" id="recv-done-modal" hidden>
+    <div class="modal-box recv-done-box" style="max-width:420px;">
+      <div class="modal-head" style="margin-bottom:8px;">
+        <h3 id="recv-modal-title">File received</h3>
+        <button type="button" class="icon-btn" id="btn-recv-modal-x" title="Close">✕</button>
+      </div>
+      <img id="recv-modal-thumb" class="recv-modal-thumb" hidden alt="" />
+      <p class="card-meta" id="recv-modal-desc">A new file arrived from your phone.</p>
+      <div class="recv-done-actions">
+        <button type="button" class="btn-pill btn-soft btn-xs" id="btn-recv-modal-open">Open</button>
+        <button type="button" class="btn-pill btn-soft btn-xs" id="btn-recv-modal-folder">Show in folder</button>
+        <button type="button" class="btn-pill btn-primary btn-xs" id="btn-recv-modal-close">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Generic Confirmation Popup (Delete All Chat / Remove Device) -->
+  <div class="modal-backdrop" id="confirm-modal" hidden>
+    <div class="modal-box" style="max-width:360px;">
+      <h3 style="margin-bottom:8px;" id="confirm-modal-title">Are you sure?</h3>
+      <p class="card-meta" id="confirm-modal-desc" style="margin-bottom:14px;">This action cannot be undone.</p>
+      <div class="recv-done-actions">
+        <button type="button" class="btn-pill btn-soft btn-xs" id="btn-confirm-cancel">Cancel</button>
+        <button type="button" class="btn-pill btn-danger-outline btn-xs" id="btn-confirm-ok">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Chat Message 3-Dot / Long-Press Context Menu -->
+  <div class="chat-ctx-menu" id="chat-ctx-menu" hidden>
+    <button type="button" class="chat-ctx-item" id="ctx-pin">Pin</button>
+    <button type="button" class="chat-ctx-item" id="ctx-copy">Copy</button>
+    <button type="button" class="chat-ctx-item" id="ctx-open" hidden>Open</button>
+    <button type="button" class="chat-ctx-item" id="ctx-save" hidden>Show in folder</button>
+    <button type="button" class="chat-ctx-item danger" id="ctx-delete">Remove</button>
+  </div>
+
+  <!-- Device Overflow Menu (safely separates Pause/Remove from Send) -->
+  <div class="chat-ctx-menu" id="dev-ctx-menu" hidden>
+    <button type="button" class="chat-ctx-item" id="dev-ctx-pause">Pause receiving</button>
+    <button type="button" class="chat-ctx-item danger" id="dev-ctx-remove">Remove device</button>
+  </div>
+
+  <!-- Phone Message / OTP Popup Banner (PC) -->
+  <div class="otp-toast msg-popup-toast" id="otp-toast" hidden>
+    <div class="otp-toast-body">
+      <div class="otp-toast-label" id="otp-toast-label">Phone Message</div>
+      <div class="msg-popup-text" id="otp-toast-code"></div>
+    </div>
+    <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+      <button type="button" class="btn-pill btn-soft btn-xs" id="btn-read-msg">Read</button>
+      <button type="button" class="btn-pill btn-primary btn-xs" id="btn-copy-otp" hidden>Copy OTP</button>
+      <button type="button" class="icon-btn" id="btn-close-otp" title="Close">✕</button>
+    </div>
+  </div>
+
+  <!-- Info Guide Modal (Simple English explanations for network/firewall options) -->
+  <div class="modal-backdrop" id="info-guide-modal" hidden>
+    <div class="modal-box info-guide-box">
+      <div class="modal-head" style="margin-bottom:10px;">
+        <div class="info-guide-head-left">
+          <span class="info-guide-badge">i</span>
+          <h3 id="info-guide-title">About this feature</h3>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-info-guide" title="Close">✕</button>
+      </div>
+      <div class="info-guide-body" id="info-guide-body"></div>
+      <div class="recv-done-actions" style="margin-top:16px;">
+        <button type="button" class="btn-pill btn-primary btn-xs" id="btn-ok-info-guide">Got it</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom Text Selection Copy Menu (for WebView2 where default context menu is off) -->
+  <div class="chat-ctx-menu" id="text-sel-menu" hidden>
+    <button type="button" class="chat-ctx-item" id="sel-ctx-copy">Copy selected text</button>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="/app.js?v=21"></script>
+</body>
+</html>

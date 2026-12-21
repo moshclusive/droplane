@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/notif_bat_root"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:padding="14dp"
+    android:background="#1F2937">
+
+    <TextView
+        android:id="@+id/notif_bat_title"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Battery Low"
+        android:textColor="#FF3B30"
+        android:textSize="15sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/notif_bat_text"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:text="Battery is below 30%. Please connect charger."
+        android:textColor="#FF5A4F"
+        android:textSize="13sp" />
+</LinearLayout>

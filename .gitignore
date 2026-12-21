@@ -1,0 +1,20 @@
+# Build outputs
+/target/
+android/build/
+*.apk
+*.apk.idsig
+*.exe
+
+# Signing keys and secrets, never commit these
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+
+# Personal config
+droplane.json
+
+# Local files
+.vscode/
+*.log
