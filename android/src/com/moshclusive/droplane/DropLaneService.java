@@ -137,6 +137,7 @@ public class DropLaneService extends Service {
     public static volatile long lastSeenChatTs = 0;
     public static volatile long shutdownAtMs = 0;
     public static volatile boolean autoCameraSync = false;
+    public static volatile boolean keepBgActive = false;
     public static volatile boolean pcSpeakerOnPhone = false;
     public static volatile int audioBufferMode = 1; // 0 = Low (~120ms), 1 = Smooth (~260ms), 2 = Ultra (~480ms)
     public static volatile int pcVolumePct = 50;
@@ -161,6 +162,9 @@ public class DropLaneService extends Service {
     private WifiManager.MulticastLock multicastLock;
     private WifiManager.WifiLock audioWifiLock;
     private PowerManager.WakeLock audioWakeLock;
+    private WifiManager.WifiLock transferWifiLock;
+    private PowerManager.WakeLock transferWakeLock;
+    private WifiManager.WifiLock idleWifiLock;
     private ContentObserver cameraObserver;
     private ContentObserver smsObserver;
     private BroadcastReceiver batteryReceiver;
@@ -201,6 +205,7 @@ public class DropLaneService extends Service {
         pausedReceive = sp.getBoolean("paused_receive", false);
         autoOpenLinks = sp.getBoolean("auto_open_links", false);
         autoCameraSync = sp.getBoolean("auto_camera_sync", false);
+        keepBgActive = sp.getBoolean("keep_bg_active", false);
         audioBufferMode = sp.getInt("audio_buffer_mode", 1);
         phoneAudioVolPct = sp.getInt("phone_audio_vol", 100);
         phoneAudioMuted = sp.getBoolean("phone_audio_muted", false);
@@ -208,9 +213,8 @@ public class DropLaneService extends Service {
         bootEpochSec = System.currentTimeMillis() / 1000L;
         if (autoCameraSync) autoCameraSinceSec = bootEpochSec - 20;
 
-        // Keep an invisible/minimal foreground anchor only when linked so Android never kills
-        // DropLane in background and right-click Send-To popups always appear immediately.
-        if (!pcUrl.isEmpty()) {
+        // Only pin the foreground service when "Keep Active in Background" is enabled
+        if (!pcUrl.isEmpty() && keepBgActive) {
             startQuietLinkForeground();
         }
         ioPool.execute(this::runPhoneStorageServer);
@@ -225,6 +229,14 @@ public class DropLaneService extends Service {
                 multicastLock = wm.createMulticastLock("DropLaneBeacon");
                 multicastLock.setReferenceCounted(false);
                 multicastLock.acquire();
+                if (keepBgActive) {
+                    int wmode = Build.VERSION.SDK_INT >= 29
+                        ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    idleWifiLock = wm.createWifiLock(wmode, "DropLane:IdleLinkWifi");
+                    idleWifiLock.setReferenceCounted(false);
+                    idleWifiLock.acquire();
+                }
             }
         } catch (Exception ignored) {}
 
@@ -246,7 +258,7 @@ public class DropLaneService extends Service {
         if (intent != null && intent.hasExtra("set_pc_url")) {
             setPcUrl(intent.getStringExtra("set_pc_url"));
         }
-        if (!pcUrl.isEmpty()) {
+        if (!pcUrl.isEmpty() && keepBgActive) {
             startQuietLinkForeground();
         }
         return START_STICKY;
@@ -266,16 +278,15 @@ public class DropLaneService extends Service {
         return false;
     }
 
-    /** Keep background service listening whenever linked to a PC so SendTo/PC pushes show popups immediately. */
+    /** Keep background service alive only when "Keep Active in Background" is ON or a task is actively running. */
     public static boolean shouldKeepAlive() {
-        return connected || (pcUrl != null && !pcUrl.isEmpty())
-            || autoCameraSync || hasActiveTransfers() || isRinging || pcSpeakerOnPhone
+        return keepBgActive || autoCameraSync || hasActiveTransfers() || isRinging || pcSpeakerOnPhone
             || shutdownAtMs > System.currentTimeMillis();
     }
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        if (pcUrl != null && !pcUrl.isEmpty()) {
+        if (keepBgActive && pcUrl != null && !pcUrl.isEmpty()) {
             try {
                 Intent restart = new Intent(getApplicationContext(), DropLaneBootReceiver.class);
                 restart.setAction(DropLaneBootReceiver.ACTION_RESTART);
@@ -305,6 +316,8 @@ public class DropLaneService extends Service {
         try { if (cameraObserver != null) getContentResolver().unregisterContentObserver(cameraObserver); } catch (Exception ignored) {}
         try { if (smsObserver != null) getContentResolver().unregisterContentObserver(smsObserver); } catch (Exception ignored) {}
         try { if (multicastLock != null && multicastLock.isHeld()) multicastLock.release(); } catch (Exception ignored) {}
+        try { if (idleWifiLock != null && idleWifiLock.isHeld()) idleWifiLock.release(); } catch (Exception ignored) {}
+        releaseTransferLocks();
         try { if (activeSseConn != null) activeSseConn.disconnect(); } catch (Exception ignored) {}
         try { if (phoneServer != null) phoneServer.close(); } catch (Exception ignored) {}
         ioPool.shutdownNow();
@@ -459,8 +472,39 @@ public class DropLaneService extends Service {
         }
         pcUrl = clean;
         ed.putString("pc_url", clean).apply();
-        startQuietLinkForeground();
+        if (keepBgActive) {
+            startQuietLinkForeground();
+        }
         try { if (activeSseConn != null) activeSseConn.disconnect(); } catch (Exception ignored) {}
+        broadcastState(true);
+    }
+
+    public void setKeepBgActive(boolean enable) {
+        keepBgActive = enable;
+        getSharedPreferences("droplane", MODE_PRIVATE).edit().putBoolean("keep_bg_active", enable).apply();
+        if (enable) {
+            if (!pcUrl.isEmpty()) startQuietLinkForeground();
+            try {
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                if (wm != null && (idleWifiLock == null || !idleWifiLock.isHeld())) {
+                    int wmode = Build.VERSION.SDK_INT >= 29
+                        ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    idleWifiLock = wm.createWifiLock(wmode, "DropLane:IdleLinkWifi");
+                    idleWifiLock.setReferenceCounted(false);
+                    idleWifiLock.acquire();
+                }
+            } catch (Exception ignored) {}
+        } else {
+            try { if (idleWifiLock != null && idleWifiLock.isHeld()) idleWifiLock.release(); } catch (Exception ignored) {}
+            if (!hasActiveTransfers() && !pcSpeakerOnPhone && !isRinging) {
+                releaseTransferLocks();
+                try {
+                    if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE);
+                    else stopForeground(true);
+                } catch (Exception ignored) {}
+            }
+        }
         broadcastState(true);
     }
 
@@ -784,6 +828,7 @@ public class DropLaneService extends Service {
                 if (sseCode == 200) {
                     waitingApproval = false;
                     connected = true;
+                    if (keepBgActive) startQuietLinkForeground();
                     if (pcName == null || pcName.trim().isEmpty() || "Searching PC...".equals(pcName)) {
                         String fallbackName = "PC";
                         try {
@@ -989,6 +1034,8 @@ public class DropLaneService extends Service {
         File dlRoot = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropLane");
         if (!dlRoot.exists()) dlRoot.mkdirs();
 
+        acquireTransferLocks();
+        try {
         for (int i = 0; i < items.length(); i++) {
             JSONObject it = items.optJSONObject(i);
             if (it == null) continue;
@@ -1016,6 +1063,9 @@ public class DropLaneService extends Service {
 
                 long contentLen = conn.getContentLengthLong();
                 if (contentLen > 0) row.size = contentLen;
+                // Resolve filename extension from Content-Disposition / Content-Type if missing or .bin
+                saveName = resolveIncomingFilename(saveName, conn.getHeaderField("Content-Disposition"), conn.getContentType());
+                row.name = saveName;
 
                 long t0 = System.currentTimeMillis();
                 long loaded = 0;
@@ -1043,6 +1093,16 @@ public class DropLaneService extends Service {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             android.content.ContentValues cv = new android.content.ContentValues();
                             cv.put(MediaStore.Downloads.DISPLAY_NAME, saveName);
+                            String msMime = conn.getContentType();
+                            if (msMime != null && msMime.contains(";")) msMime = msMime.split(";")[0].trim();
+                            if (msMime == null || msMime.isEmpty() || "application/octet-stream".equalsIgnoreCase(msMime)) {
+                                int dot = saveName.lastIndexOf('.');
+                                if (dot >= 0 && dot + 1 < saveName.length()) {
+                                    String gm = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(saveName.substring(dot + 1).toLowerCase(java.util.Locale.ROOT));
+                                    if (gm != null) msMime = gm;
+                                }
+                            }
+                            if (msMime != null && !msMime.isEmpty()) cv.put(MediaStore.Downloads.MIME_TYPE, msMime);
                             cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DropLane");
                             cv.put(MediaStore.Downloads.IS_PENDING, 1);
                             Uri msUri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
@@ -1084,6 +1144,9 @@ public class DropLaneService extends Service {
             }
             broadcastState(true);
         }
+        } finally {
+            releaseTransferLocks();
+        }
 
         try {
             HttpURLConnection dc = (HttpURLConnection) new URL(pcUrl + "/api/offers/" + enc(offId)).openConnection();
@@ -1101,11 +1164,113 @@ public class DropLaneService extends Service {
         while (running) {
             try {
                 UploadJob job = uploadQueue.take();
-                streamUploadUri(job.uri, job.autoPhoto);
+                acquireTransferLocks();
+                try {
+                    streamUploadUri(job.uri, job.autoPhoto);
+                } finally {
+                    releaseTransferLocks();
+                }
             } catch (InterruptedException e) {
                 break;
             }
         }
+    }
+
+    private boolean hasRealExtension(String name) {
+        if (name == null) return false;
+        int dot = name.lastIndexOf('.');
+        if (dot <= 0 || dot + 1 >= name.length()) return false;
+        String ext = name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+        return !"bin".equals(ext);
+    }
+
+    private String resolveDisplayName(ContentResolver cr, Uri uri, String fallbackStem) {
+        String name = null;
+        String mime = null;
+        try (Cursor c = cr.query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (ni >= 0) {
+                    String s = c.getString(ni);
+                    if (s != null && !s.trim().isEmpty()) name = s.trim();
+                }
+            }
+        } catch (Exception ignored) {}
+        if (name == null || name.isEmpty()) {
+            String seg = uri.getLastPathSegment();
+            if (seg != null && !seg.trim().isEmpty()) {
+                String cleanSeg = seg.trim();
+                int colon = cleanSeg.lastIndexOf(':');
+                if (colon >= 0 && colon + 1 < cleanSeg.length()) cleanSeg = cleanSeg.substring(colon + 1);
+                int slash = cleanSeg.lastIndexOf('/');
+                if (slash >= 0 && slash + 1 < cleanSeg.length()) cleanSeg = cleanSeg.substring(slash + 1);
+                name = cleanSeg;
+            }
+        }
+        if (name == null || name.isEmpty()) {
+            name = fallbackStem != null && !fallbackStem.isEmpty() ? fallbackStem : ("file_" + System.currentTimeMillis());
+        }
+        try {
+            mime = cr.getType(uri);
+        } catch (Exception ignored) {}
+        if (!hasRealExtension(name) && mime != null && !mime.isEmpty() && !"application/octet-stream".equalsIgnoreCase(mime)) {
+            String ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime.toLowerCase(java.util.Locale.ROOT));
+            if (ext != null && !ext.isEmpty()) {
+                String lower = name.toLowerCase(java.util.Locale.ROOT);
+                if (lower.endsWith(".bin") && name.length() > 4) {
+                    name = name.substring(0, name.length() - 4) + "." + ext;
+                } else if (!name.contains(".")) {
+                    name = name + "." + ext;
+                }
+            }
+        }
+        return name;
+    }
+
+    private String resolveIncomingFilename(String currentName, String contentDisp, String contentType) {
+        String name = (currentName != null && !currentName.trim().isEmpty()) ? currentName.trim() : "";
+        if (!hasRealExtension(name) && contentDisp != null) {
+            try {
+                String fn = null;
+                int starIdx = contentDisp.toLowerCase(java.util.Locale.ROOT).indexOf("filename*=utf-8''");
+                if (starIdx >= 0) {
+                    String rest = contentDisp.substring(starIdx + 17);
+                    int semi = rest.indexOf(';');
+                    if (semi >= 0) rest = rest.substring(0, semi);
+                    fn = java.net.URLDecoder.decode(rest.trim(), "UTF-8");
+                } else {
+                    int fnIdx = contentDisp.toLowerCase(java.util.Locale.ROOT).indexOf("filename=");
+                    if (fnIdx >= 0) {
+                        String rest = contentDisp.substring(fnIdx + 9).trim();
+                        if (rest.startsWith("\"")) {
+                            int endQ = rest.indexOf('"', 1);
+                            if (endQ > 1) fn = rest.substring(1, endQ);
+                        } else {
+                            int semi = rest.indexOf(';');
+                            fn = (semi >= 0 ? rest.substring(0, semi) : rest).trim();
+                        }
+                    }
+                }
+                if (fn != null && !fn.trim().isEmpty() && (name.isEmpty() || hasRealExtension(fn))) {
+                    name = fn.trim();
+                }
+            } catch (Exception ignored) {}
+        }
+        if (name.isEmpty()) name = "file_" + System.currentTimeMillis();
+        if (!hasRealExtension(name) && contentType != null) {
+            String base = contentType.split(";")[0].trim().toLowerCase(java.util.Locale.ROOT);
+            if (!base.isEmpty() && !"application/octet-stream".equals(base)) {
+                String ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(base);
+                if (ext != null && !ext.isEmpty()) {
+                    if (name.toLowerCase(java.util.Locale.ROOT).endsWith(".bin") && name.length() > 4) {
+                        name = name.substring(0, name.length() - 4) + "." + ext;
+                    } else if (!name.contains(".")) {
+                        name = name + "." + ext;
+                    }
+                }
+            }
+        }
+        return name;
     }
 
     private void streamUploadUri(Uri uri, boolean autoPhoto) {
@@ -1114,14 +1279,14 @@ public class DropLaneService extends Service {
             return;
         }
         ContentResolver cr = getContentResolver();
-        String name = "file.bin";
+        String name = resolveDisplayName(cr, uri, "file_" + System.currentTimeMillis());
         long size = -1;
-        try (Cursor c = cr.query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
+        String mimeType = null;
+        try { mimeType = cr.getType(uri); } catch (Exception ignored) {}
+        try (Cursor c = cr.query(uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
             if (c != null && c.moveToFirst()) {
-                int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
                 int si = c.getColumnIndex(OpenableColumns.SIZE);
-                if (ni >= 0 && c.getString(ni) != null) name = c.getString(ni);
-                if (si >= 0) size = c.getLong(si);
+                if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
             }
         } catch (Exception ignored) {}
 
@@ -1129,6 +1294,7 @@ public class DropLaneService extends Service {
         entry.id = UUID.randomUUID().toString();
         entry.name = name;
         entry.size = Math.max(0, size);
+        entry.localPath = uri.toString();
         entry.status = "active";
         synchronized (sendList) { sendList.add(0, entry); }
         broadcastState(true);
@@ -1181,6 +1347,7 @@ public class DropLaneService extends Service {
             conn.setConnectTimeout(8000);
             conn.setReadTimeout(60000);
             if (!authToken.isEmpty()) conn.setRequestProperty("x-droplane-token", authToken);
+            if (mimeType != null && !mimeType.isEmpty()) conn.setRequestProperty("Content-Type", mimeType);
             if (size > 0) conn.setFixedLengthStreamingMode(size - resumeOffset);
             else conn.setChunkedStreamingMode(256 * 1024);
 
@@ -1287,10 +1454,9 @@ public class DropLaneService extends Service {
         ioPool.execute(() -> {
             try {
                 ContentResolver cr = getContentResolver();
-                String name = "File_" + System.currentTimeMillis();
-                try (Cursor c = cr.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-                    if (c != null && c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
-                } catch (Exception ignored) {}
+                String name = resolveDisplayName(cr, uri, "File_" + System.currentTimeMillis());
+                String mimeType = null;
+                try { mimeType = cr.getType(uri); } catch (Exception ignored) {}
                 sendToast("Sending " + name + "...");
                 String u = pcUrl + "/api/chat/media?name=" + enc(name)
                     + "&sender_name=" + enc(deviceName) + "&sender_type=mobile";
@@ -1299,6 +1465,7 @@ public class DropLaneService extends Service {
                 conn.setDoOutput(true);
                 conn.setChunkedStreamingMode(65536);
                 if (!authToken.isEmpty()) conn.setRequestProperty("x-droplane-token", authToken);
+                if (mimeType != null && !mimeType.isEmpty()) conn.setRequestProperty("Content-Type", mimeType);
                 byte[] buf = new byte[65536];
                 try (InputStream is = cr.openInputStream(uri); OutputStream os = conn.getOutputStream()) {
                     int n;
@@ -2086,9 +2253,9 @@ public class DropLaneService extends Service {
         smsObserver = new ContentObserver(bgHandler) {
             @Override
             public void onChange(boolean selfChange) {
-                if (pcUrl == null || pcUrl.isEmpty() || !connected) return;
+                if (pcUrl == null || pcUrl.isEmpty()) return;
                 bgHandler.removeCallbacks(smsSyncDebounced);
-                bgHandler.postDelayed(smsSyncDebounced, 2000);
+                bgHandler.postDelayed(smsSyncDebounced, 800);
             }
         };
         try {
@@ -2215,6 +2382,33 @@ public class DropLaneService extends Service {
     private void releaseAudioLocks() {
         try { if (audioWakeLock != null && audioWakeLock.isHeld()) audioWakeLock.release(); } catch (Exception ignored) {}
         try { if (audioWifiLock != null && audioWifiLock.isHeld()) audioWifiLock.release(); } catch (Exception ignored) {}
+    }
+
+    private void acquireTransferLocks() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && (transferWakeLock == null || !transferWakeLock.isHeld())) {
+                transferWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DropLane:TransferWake");
+                transferWakeLock.setReferenceCounted(false);
+                transferWakeLock.acquire(30 * 60 * 1000L);
+            }
+        } catch (Exception ignored) {}
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wm != null && (transferWifiLock == null || !transferWifiLock.isHeld())) {
+                int mode = Build.VERSION.SDK_INT >= 29
+                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                transferWifiLock = wm.createWifiLock(mode, "DropLane:TransferWifi");
+                transferWifiLock.setReferenceCounted(false);
+                transferWifiLock.acquire();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void releaseTransferLocks() {
+        try { if (transferWakeLock != null && transferWakeLock.isHeld()) transferWakeLock.release(); } catch (Exception ignored) {}
+        try { if (transferWifiLock != null && transferWifiLock.isHeld()) transferWifiLock.release(); } catch (Exception ignored) {}
     }
 
     private InputStream openPcAudioStream(String urlStr) throws Exception {

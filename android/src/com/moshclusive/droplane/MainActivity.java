@@ -92,6 +92,8 @@ public class MainActivity extends Activity {
     private LinearLayout chatFilterBar, chatLinkBar;
     private TextView hdrSub;
     private TextView btnStoragePerm;
+    private boolean recvSelectMode = false;
+    private final java.util.LinkedHashSet<String> recvSelectedPaths = new java.util.LinkedHashSet<>();
     private TextView stopRingBanner;
     private FrameLayout contentHost;
     private Button navSend, navRecv, navChat, navRules;
@@ -206,6 +208,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // Ensure DropLaneService runs while the app is open so any PC-queued files download automatically
+        // even when "Keep Active in Background" is OFF.
+        try {
+            Intent svc = new Intent(this, DropLaneService.class);
+            startService(svc);
+        } catch (Exception ignored) {}
         IntentFilter f = new IntentFilter();
         f.addAction(DropLaneService.ACTION_STATE);
         f.addAction(DropLaneService.ACTION_TOAST);
@@ -257,6 +265,20 @@ public class MainActivity extends Activity {
             req.add(Manifest.permission.READ_CONTACTS);
         }
         if (!req.isEmpty()) requestPermissions(req.toArray(new String[0]), REQ_PERM);
+        maybePromptBatteryOptimizationOnce();
+    }
+
+    private void maybePromptBatteryOptimizationOnce() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
+        try {
+            android.content.SharedPreferences sp = getSharedPreferences("droplane", MODE_PRIVATE);
+            if (sp.getBoolean("asked_battery_opt", false)) return;
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) return;
+            sp.edit().putBoolean("asked_battery_opt", true).apply();
+            Intent bi = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
+            startActivity(bi);
+        } catch (Exception ignored) {}
     }
 
     private boolean hasFullStorageAccess() {
@@ -308,11 +330,7 @@ public class MainActivity extends Activity {
         if (openFile != null && !openFile.isEmpty()) {
             intent.removeExtra("open_file");
             if (openFile.startsWith("content://")) {
-                try {
-                    Intent viewI = new Intent(Intent.ACTION_VIEW, Uri.parse(openFile));
-                    viewI.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(viewI);
-                } catch (Exception ignored) {}
+                openContentUri(openFile, null);
             } else {
                 openLocalFile(new File(openFile));
             }
@@ -1357,6 +1375,27 @@ public class MainActivity extends Activity {
         prefCard.setOrientation(LinearLayout.VERTICAL);
         prefCard.setBackground(roundRect(COL_CARD, COL_BORDER, 16));
 
+        boolean keepBg = getSharedPreferences("droplane", MODE_PRIVATE).getBoolean("keep_bg_active", false);
+        prefCard.addView(makePrefRow(
+            "Keep Active in Background",
+            keepBg ? "Instant PC sends even when app is closed" : "Battery-saver • Receives queued files when opened",
+            keepBg ? "ON" : "OFF",
+            keepBg,
+            v -> {
+                boolean next = !getSharedPreferences("droplane", MODE_PRIVATE).getBoolean("keep_bg_active", false);
+                DropLaneService s = DropLaneService.getInstance();
+                if (s != null) {
+                    s.setKeepBgActive(next);
+                } else {
+                    getSharedPreferences("droplane", MODE_PRIVATE).edit().putBoolean("keep_bg_active", next).apply();
+                    DropLaneService.keepBgActive = next;
+                }
+                Toast.makeText(this, next ? "Background receive ON" : "Battery-saver mode ON", Toast.LENGTH_SHORT).show();
+                renderReceiveTab();
+            }
+        ));
+        prefCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
         boolean camOn = DropLaneService.autoCameraSync;
         prefCard.addView(makePrefRow("Cam Sync", "Auto-send new camera photos to PC", camOn ? "ON" : "OFF", camOn, v -> {
             DropLaneService s = DropLaneService.getInstance();
@@ -1427,17 +1466,98 @@ public class MainActivity extends Activity {
         ));
         recvBody.addView(folderCard, fcLp);
 
-        // 4. Recent Received Files (tap to open immediately)
+        // 4. Recent Received Files (tap to open, long-press to multi-select & send to PC)
         List<DropLaneService.TransferEntry> recents;
         synchronized (DropLaneService.recentReceived) { recents = new ArrayList<>(DropLaneService.recentReceived); }
         if (!recents.isEmpty()) {
             TextView recHead = new TextView(this);
-            recHead.setText("RECENTLY RECEIVED");
+            recHead.setText("RECENTLY RECEIVED  •  Long-press to multi-select");
             recHead.setTextColor(COL_MUTED);
             recHead.setTextSize(11);
             recHead.setTypeface(null, Typeface.BOLD);
             recHead.setPadding(dp(4), dp(16), 0, dp(6));
             recvBody.addView(recHead);
+
+            if (recvSelectMode) {
+                LinearLayout selBar = new LinearLayout(this);
+                selBar.setOrientation(LinearLayout.HORIZONTAL);
+                selBar.setGravity(Gravity.CENTER_VERTICAL);
+                selBar.setBackground(roundRect(COL_ACCENT_SOFT, COL_ACCENT, 12));
+                selBar.setPadding(dp(10), dp(8), dp(10), dp(8));
+                LinearLayout.LayoutParams selBarLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                selBarLp.bottomMargin = dp(8);
+
+                TextView selCount = new TextView(this);
+                selCount.setText(recvSelectedPaths.size() + " selected");
+                selCount.setTextColor(COL_ACCENT);
+                selCount.setTextSize(12.5f);
+                selCount.setTypeface(null, Typeface.BOLD);
+                selBar.addView(selCount, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                TextView btnAll = new TextView(this);
+                boolean allSel = true;
+                for (DropLaneService.TransferEntry re : recents) {
+                    if (re.localPath != null && !recvSelectedPaths.contains(re.localPath)) { allSel = false; break; }
+                }
+                btnAll.setText(allSel ? "None" : "Select All");
+                btnAll.setTextColor(COL_ACCENT);
+                btnAll.setTextSize(12f);
+                btnAll.setTypeface(null, Typeface.BOLD);
+                btnAll.setPadding(dp(8), dp(4), dp(8), dp(4));
+                final boolean doClear = allSel;
+                btnAll.setOnClickListener(v -> {
+                    if (doClear) recvSelectedPaths.clear();
+                    else for (DropLaneService.TransferEntry re : recents) if (re.localPath != null) recvSelectedPaths.add(re.localPath);
+                    renderReceiveTab();
+                });
+                selBar.addView(btnAll);
+
+                TextView btnSend = new TextView(this);
+                btnSend.setText("Send Selected");
+                btnSend.setTextColor(Color.WHITE);
+                btnSend.setTextSize(12f);
+                btnSend.setTypeface(null, Typeface.BOLD);
+                btnSend.setBackground(roundRect(COL_ACCENT, 0, 10));
+                btnSend.setPadding(dp(10), dp(5), dp(10), dp(5));
+                btnSend.setOnClickListener(v -> {
+                    List<Uri> uris = new ArrayList<>();
+                    for (String lp : recvSelectedPaths) {
+                        try {
+                            if (lp.startsWith("content://")) uris.add(Uri.parse(lp));
+                            else {
+                                File f = new File(lp);
+                                if (f.exists()) uris.add(DropLaneFileProvider.uriForFile(f));
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    recvSelectMode = false;
+                    recvSelectedPaths.clear();
+                    DropLaneService s = DropLaneService.getInstance();
+                    if (s != null && !uris.isEmpty()) {
+                        s.enqueueUris(uris);
+                        Toast.makeText(this, "Queued " + uris.size() + " file(s) to send", Toast.LENGTH_SHORT).show();
+                        switchTab("send");
+                    } else {
+                        renderReceiveTab();
+                    }
+                });
+                selBar.addView(btnSend);
+
+                TextView btnCancel = new TextView(this);
+                btnCancel.setText("Cancel");
+                btnCancel.setTextColor(COL_MUTED);
+                btnCancel.setTextSize(12f);
+                btnCancel.setTypeface(null, Typeface.BOLD);
+                btnCancel.setPadding(dp(8), dp(4), dp(4), dp(4));
+                btnCancel.setOnClickListener(v -> {
+                    recvSelectMode = false;
+                    recvSelectedPaths.clear();
+                    renderReceiveTab();
+                });
+                selBar.addView(btnCancel);
+                recvBody.addView(selBar, selBarLp);
+            }
+
             for (DropLaneService.TransferEntry e : recents) {
                 recvBody.addView(makeTransferRow(e, true));
             }
@@ -1914,9 +2034,27 @@ public class MainActivity extends Activity {
 
     private View makeTransferRow(DropLaneService.TransferEntry e, boolean showOpen) {
         LinearLayout card = new LinearLayout(this);
+        boolean isSelected = showOpen && e.localPath != null && recvSelectMode && recvSelectedPaths.contains(e.localPath);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(roundRect(COL_CARD, COL_BORDER, 14));
+        card.setBackground(roundRect(isSelected ? COL_ACCENT_SOFT : COL_CARD, isSelected ? COL_ACCENT : COL_BORDER, 14));
         card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        if (showOpen && "done".equals(e.status) && e.localPath != null) {
+            final String lpSel = e.localPath;
+            card.setOnLongClickListener(v -> {
+                recvSelectMode = true;
+                recvSelectedPaths.add(lpSel);
+                renderReceiveTab();
+                return true;
+            });
+            card.setOnClickListener(v -> {
+                if (recvSelectMode) {
+                    if (recvSelectedPaths.contains(lpSel)) recvSelectedPaths.remove(lpSel);
+                    else recvSelectedPaths.add(lpSel);
+                    if (recvSelectedPaths.isEmpty()) recvSelectMode = false;
+                    renderReceiveTab();
+                }
+            });
+        }
         LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         cLp.bottomMargin = dp(8);
         card.setLayoutParams(cLp);
@@ -1972,12 +2110,13 @@ public class MainActivity extends Activity {
 
         if (showOpen && "done".equals(e.status) && e.localPath != null) {
             final String lpStr = e.localPath;
+            final String displayName = e.name;
             TextView of = new TextView(this);
             of.setText("Open Folder");
             of.setTextColor(COL_ACCENT);
             of.setTextSize(12.5f);
             of.setTypeface(null, Typeface.BOLD);
-            of.setPadding(dp(6), 0, dp(8), 0);
+            of.setPadding(dp(6), dp(4), dp(8), dp(4));
             of.setOnClickListener(v -> openFolderContaining(lpStr.startsWith("content://") ? null : new File(lpStr)));
             bot.addView(of);
 
@@ -1986,15 +2125,10 @@ public class MainActivity extends Activity {
             op.setTextColor(COL_ACCENT);
             op.setTextSize(12.5f);
             op.setTypeface(null, Typeface.BOLD);
+            op.setPadding(dp(4), dp(4), dp(2), dp(4));
             op.setOnClickListener(v -> {
                 if (lpStr.startsWith("content://")) {
-                    try {
-                        Intent vi = new Intent(Intent.ACTION_VIEW, Uri.parse(lpStr));
-                        vi.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                        startActivity(vi);
-                    } catch (Exception ignored) {
-                        Toast.makeText(this, "Saved in Downloads/DropLane", Toast.LENGTH_SHORT).show();
-                    }
+                    openContentUri(lpStr, displayName);
                 } else {
                     openLocalFile(new File(lpStr));
                 }
@@ -2005,6 +2139,57 @@ public class MainActivity extends Activity {
         return card;
     }
 
+    private String resolveMimeType(Uri uri, String fileName) {
+        String mime = null;
+        if (uri != null && "content".equals(uri.getScheme())) {
+            try {
+                String t = getContentResolver().getType(uri);
+                if (t != null && !t.isEmpty() && !"application/octet-stream".equalsIgnoreCase(t)) {
+                    mime = t;
+                }
+            } catch (Exception ignored) {}
+        }
+        if (mime == null && fileName != null) {
+            int dot = fileName.lastIndexOf('.');
+            if (dot >= 0 && dot + 1 < fileName.length()) {
+                String ext = fileName.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+                mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            }
+        }
+        if (mime == null && uri != null && uri.getLastPathSegment() != null) {
+            String seg = uri.getLastPathSegment();
+            int dot = seg.lastIndexOf('.');
+            if (dot >= 0 && dot + 1 < seg.length()) {
+                String ext = seg.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+                mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            }
+        }
+        return (mime != null && !mime.isEmpty()) ? mime : "*/*";
+    }
+
+    private void openContentUri(String uriStr, String fileName) {
+        Uri u = Uri.parse(uriStr);
+        String mime = resolveMimeType(u, fileName);
+        Intent i = new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(u, mime);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            i.setClipData(android.content.ClipData.newRawUri("file", u));
+        } catch (Exception ignored) {}
+        try {
+            startActivity(i);
+        } catch (Exception e) {
+            try {
+                Intent chooser = new Intent(Intent.ACTION_VIEW);
+                chooser.setDataAndType(u, "*/*");
+                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(Intent.createChooser(chooser, "Open with").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (Exception e2) {
+                Toast.makeText(this, "No app found to open " + (fileName != null ? fileName : "file"), Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
     private void openFolderContaining(File f) {
         File dir = f != null ? f.getParentFile() : null;
         if (dir == null) dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropLane");
@@ -2012,53 +2197,104 @@ public class MainActivity extends Activity {
     }
 
     private void openFolder(File dir) {
+        String rel = "";
         try {
             File ext = Environment.getExternalStorageDirectory();
-            String rel = dir.getAbsolutePath();
-            try {
-                String extPath = ext.getCanonicalPath();
-                if (rel.startsWith(extPath)) {
-                    rel = rel.substring(extPath.length());
-                    while (rel.startsWith("/") || rel.startsWith("\\")) rel = rel.substring(1);
-                }
-            } catch (Exception ignored) {}
-            String docId = "primary:" + rel.replace('\\', '/');
-            Uri uri = Uri.parse("content://com.android.externalstorage.documents/document/" + Uri.encode(docId));
+            rel = dir.getCanonicalPath();
+            String extPath = ext.getCanonicalPath();
+            if (rel.startsWith(extPath)) {
+                rel = rel.substring(extPath.length());
+                while (rel.startsWith("/") || rel.startsWith("\\")) rel = rel.substring(1);
+            }
+        } catch (Exception ignored) {
+            rel = "Download/DropLane";
+        }
+        String docId = "primary:" + rel.replace('\\', '/');
+        Uri docUri = Uri.parse("content://com.android.externalstorage.documents/document/" + Uri.encode(docId));
+        try {
             Intent i = new Intent(Intent.ACTION_VIEW);
-            i.setDataAndType(uri, "vnd.android.document/directory");
+            i.setDataAndType(docUri, android.provider.DocumentsContract.Document.MIME_TYPE_DIR);
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            return;
+        } catch (Exception ignored) {}
+        // Safe fallback 1: Downloads app / system file manager
+        try {
+            Intent dl = new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS);
+            dl.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(dl);
+            return;
+        } catch (Exception ignored) {}
+        // Safe fallback 2: Open Files app at directory URI if supported
+        try {
+            Intent tree = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            tree.putExtra("android.provider.extra.INITIAL_URI", docUri);
+            tree.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(tree);
+            return;
+        } catch (Exception ignored) {}
+        Toast.makeText(this, "Folder: " + dir.getAbsolutePath(), Toast.LENGTH_LONG).show();
+    }
+
+    private void openLocalFile(File f) {
+        if (!f.exists()) {
+            Toast.makeText(this, "File not found: " + f.getName(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            Uri u = DropLaneFileProvider.uriForFile(f);
+            String mime = resolveMimeType(u, f.getName());
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(u, mime);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            try {
+                i.setClipData(android.content.ClipData.newRawUri("file", u));
+            } catch (Exception ignored) {}
             startActivity(i);
         } catch (Exception e) {
             try {
-                String docId = "primary:Download/DropLane";
-                Uri uri = Uri.parse("content://com.android.externalstorage.documents/document/" + Uri.encode(docId));
-                Intent i = new Intent(Intent.ACTION_VIEW, uri);
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(i);
+                Uri u = DropLaneFileProvider.uriForFile(f);
+                Intent chooser = new Intent(Intent.ACTION_VIEW);
+                chooser.setDataAndType(u, "*/*");
+                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(Intent.createChooser(chooser, "Open with").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             } catch (Exception e2) {
-                Toast.makeText(this, "Folder: " + dir.getAbsolutePath(), Toast.LENGTH_LONG).show();
+                Toast.makeText(this, "Saved in Downloads/DropLane/" + f.getName(), Toast.LENGTH_LONG).show();
             }
         }
     }
 
-    private void openLocalFile(File f) {
-        try {
-            Uri u = DropLaneFileProvider.uriForFile(f);
-            String ext = "";
-            int dot = f.getName().lastIndexOf('.');
-            if (dot >= 0) ext = f.getName().substring(dot + 1).toLowerCase();
-            String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
-            if (mime == null) mime = "*/*";
-            Intent i = new Intent(Intent.ACTION_VIEW);
-            i.setDataAndType(u, mime);
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
-        } catch (Exception e) {
-            Toast.makeText(this, "Saved in Downloads/DropLane/" + f.getName(), Toast.LENGTH_LONG).show();
-        }
-    }
-
     private void openPicker(String mime, int code) {
+        if (code == REQ_MEDIA) {
+            // 1. Prefer native Android Photo Picker (Android 13+ or backported via Play Services)
+            if (Build.VERSION.SDK_INT >= 33) {
+                try {
+                    Intent pp = new Intent(android.provider.MediaStore.ACTION_PICK_IMAGES);
+                    int max = 50;
+                    try { max = Math.min(100, android.provider.MediaStore.getPickImagesMaxLimit()); } catch (Exception ignored) {}
+                    pp.putExtra(android.provider.MediaStore.EXTRA_PICK_IMAGES_MAX, max);
+                    pp.setType("*/*");
+                    pp.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*"});
+                    if (pp.resolveActivity(getPackageManager()) != null) {
+                        startActivityForResult(pp, code);
+                        return;
+                    }
+                } catch (Exception ignored) {}
+            }
+            // 2. Older Android / OEM devices (e.g. Huawei EMUI INE-LX2) where ACTION_PICK breaks multi-select:
+            // use the built-in Gallery Multi-Select Picker querying MediaStore directly.
+            boolean hasRead = Build.VERSION.SDK_INT >= 33
+                ? checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+                : checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+            if (hasRead) {
+                openInAppGalleryPicker();
+            } else {
+                Toast.makeText(this, "Allow storage permission for Gallery grid (opening System Picker)", Toast.LENGTH_SHORT).show();
+                requestBasicPermissions();
+                openSystemMultiMediaPicker();
+            }
+            return;
+        }
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, code != REQ_CHAT_FILE);
@@ -2069,6 +2305,418 @@ public class MainActivity extends Activity {
             i.setType(mime);
         }
         startActivityForResult(i, code);
+    }
+
+    private void openSystemMultiMediaPicker() {
+        try {
+            Intent gc = new Intent(Intent.ACTION_GET_CONTENT);
+            gc.addCategory(Intent.CATEGORY_OPENABLE);
+            gc.setType("*/*");
+            gc.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*"});
+            gc.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(Intent.createChooser(gc, "Select photos & videos"), REQ_MEDIA);
+        } catch (Exception e) {
+            Intent od = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            od.addCategory(Intent.CATEGORY_OPENABLE);
+            od.setType("*/*");
+            od.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*"});
+            od.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(od, REQ_MEDIA);
+        }
+    }
+
+    private static class GalleryItem {
+        long id;
+        Uri uri;
+        String name;
+        boolean isVideo;
+        long dateSec;
+    }
+
+    private void openInAppGalleryPicker() {
+        final android.app.Dialog dlg = new android.app.Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar);
+        final LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(COL_BG);
+
+        // Header
+        final LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setBackgroundColor(COL_CARD);
+        header.setPadding(dp(12), dp(10), dp(10), dp(10));
+
+        final LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        final TextView titleTv = new TextView(this);
+        titleTv.setText("Select Media");
+        titleTv.setTextColor(COL_TEXT);
+        titleTv.setTextSize(17);
+        titleTv.setTypeface(null, Typeface.BOLD);
+        final TextView countTv = new TextView(this);
+        countTv.setText("Tap or long-press items • 0 selected");
+        countTv.setTextColor(COL_MUTED);
+        countTv.setTextSize(12);
+        titleCol.addView(titleTv);
+        titleCol.addView(countTv);
+        header.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView sysBtn = new TextView(this);
+        sysBtn.setText("System Picker");
+        sysBtn.setTextColor(COL_ACCENT);
+        sysBtn.setTextSize(12);
+        sysBtn.setTypeface(null, Typeface.BOLD);
+        sysBtn.setBackground(roundRect(COL_ACCENT_SOFT, COL_ACCENT, 10));
+        sysBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        sysBtn.setOnClickListener(v -> {
+            dlg.dismiss();
+            openSystemMultiMediaPicker();
+        });
+        header.addView(sysBtn);
+
+        final TextView closeBtn = new TextView(this);
+        closeBtn.setText("✕");
+        closeBtn.setTextColor(COL_TEXT);
+        closeBtn.setTextSize(18);
+        closeBtn.setPadding(dp(12), dp(4), dp(6), dp(4));
+        closeBtn.setOnClickListener(v -> dlg.dismiss());
+        header.addView(closeBtn);
+        root.addView(header);
+        root.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        // Filter bar: All | Photos | Videos
+        final LinearLayout filterBar = new LinearLayout(this);
+        filterBar.setOrientation(LinearLayout.HORIZONTAL);
+        filterBar.setBackgroundColor(COL_CARD);
+        filterBar.setPadding(dp(10), dp(8), dp(10), dp(8));
+        final String[] filterMode = {"all"};
+        final List<GalleryItem> allItems = new ArrayList<>();
+        final List<GalleryItem> shownItems = new ArrayList<>();
+        final java.util.LinkedHashMap<Uri, GalleryItem> selected = new java.util.LinkedHashMap<>();
+        final LruCache<String, Bitmap> thumbCache = new LruCache<String, Bitmap>(4 * 1024 * 1024) {
+            @Override protected int sizeOf(String key, Bitmap value) { return value.getByteCount(); }
+        };
+
+        final TextView chipAll = new TextView(this);
+        final TextView chipPhotos = new TextView(this);
+        final TextView chipVideos = new TextView(this);
+        final TextView sendBtn = new TextView(this);
+        final TextView selAllBtn = new TextView(this);
+        final TextView loadingTv = new TextView(this);
+
+        final Runnable updateBar = () -> {
+            int n = selected.size();
+            countTv.setText(n == 0 ? "Tap or long-press items • 0 selected" : n + " selected");
+            sendBtn.setText(n > 0 ? "Send Selected (" + n + ")" : "Send Selected");
+            sendBtn.setAlpha(n > 0 ? 1f : 0.45f);
+            sendBtn.setEnabled(n > 0);
+            boolean allShownSel = !shownItems.isEmpty();
+            for (GalleryItem gi : shownItems) {
+                if (!selected.containsKey(gi.uri)) { allShownSel = false; break; }
+            }
+            selAllBtn.setText(allShownSel ? "Clear" : "Select All");
+            for (TextView[] pair : new TextView[][]{{chipAll}, {chipPhotos}, {chipVideos}}) {
+                TextView c = pair[0];
+                String tag = (String) c.getTag();
+                boolean act = filterMode[0].equals(tag);
+                c.setBackground(roundRect(act ? COL_ACCENT : COL_ACCENT_SOFT, act ? 0 : COL_BORDER, 14));
+                c.setTextColor(act ? Color.WHITE : COL_TEXT);
+            }
+        };
+
+        for (Object[] def : new Object[][]{{chipAll, "All", "all"}, {chipPhotos, "Photos", "photo"}, {chipVideos, "Videos", "video"}}) {
+            TextView c = (TextView) def[0];
+            c.setText((String) def[1]);
+            c.setTag(def[2]);
+            c.setTextSize(12.5f);
+            c.setTypeface(null, Typeface.BOLD);
+            c.setPadding(dp(12), dp(6), dp(12), dp(6));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            clp.rightMargin = dp(8);
+            filterBar.addView(c, clp);
+        }
+        root.addView(filterBar);
+
+        loadingTv.setText("Loading gallery...");
+        loadingTv.setTextColor(COL_MUTED);
+        loadingTv.setTextSize(13.5f);
+        loadingTv.setGravity(Gravity.CENTER);
+        loadingTv.setPadding(dp(16), dp(36), dp(16), dp(16));
+        root.addView(loadingTv);
+
+        final android.widget.GridView grid = new android.widget.GridView(this);
+        grid.setNumColumns(3);
+        grid.setHorizontalSpacing(dp(3));
+        grid.setVerticalSpacing(dp(3));
+        grid.setPadding(dp(3), dp(3), dp(3), dp(3));
+        grid.setClipToPadding(false);
+        grid.setStretchMode(android.widget.GridView.STRETCH_COLUMN_WIDTH);
+        final int cellPx = Math.max(dp(96), (getResources().getDisplayMetrics().widthPixels - dp(12)) / 3);
+
+        final android.widget.BaseAdapter adapter = new android.widget.BaseAdapter() {
+            @Override public int getCount() { return shownItems.size(); }
+            @Override public Object getItem(int pos) { return shownItems.get(pos); }
+            @Override public long getItemId(int pos) { return shownItems.get(pos).id; }
+
+            @Override
+            public View getView(int pos, View convertView, ViewGroup parent) {
+                final GalleryItem it = shownItems.get(pos);
+                FrameLayout cell;
+                ImageView iv;
+                TextView badge;
+                View border;
+                if (convertView instanceof FrameLayout && convertView.getTag() instanceof View[]) {
+                    cell = (FrameLayout) convertView;
+                    View[] refs = (View[]) cell.getTag();
+                    iv = (ImageView) refs[0];
+                    badge = (TextView) refs[1];
+                    border = refs[2];
+                } else {
+                    cell = new FrameLayout(MainActivity.this);
+                    cell.setLayoutParams(new android.widget.AbsListView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, cellPx));
+                    cell.setBackgroundColor(Color.parseColor("#E2E8F0"));
+                    iv = new ImageView(MainActivity.this);
+                    iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    cell.addView(iv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                    border = new View(MainActivity.this);
+                    cell.addView(border, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                    TextView vidTag = new TextView(MainActivity.this);
+                    vidTag.setText("▶ VIDEO");
+                    vidTag.setTextColor(Color.WHITE);
+                    vidTag.setTextSize(9.5f);
+                    vidTag.setTypeface(null, Typeface.BOLD);
+                    vidTag.setBackground(roundRect(Color.argb(170, 0, 0, 0), 0, 6));
+                    vidTag.setPadding(dp(5), dp(2), dp(5), dp(2));
+                    FrameLayout.LayoutParams vlp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.START);
+                    vlp.setMargins(dp(4), 0, 0, dp(4));
+                    cell.addView(vidTag, vlp);
+
+                    badge = new TextView(MainActivity.this);
+                    badge.setGravity(Gravity.CENTER);
+                    badge.setTextSize(12);
+                    badge.setTypeface(null, Typeface.BOLD);
+                    FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.TOP | Gravity.END);
+                    blp.setMargins(0, dp(5), dp(5), 0);
+                    cell.addView(badge, blp);
+
+                    cell.setTag(new View[]{iv, badge, border, vidTag});
+                }
+                View[] refs = (View[]) cell.getTag();
+                TextView vidTag = (TextView) refs[3];
+                vidTag.setVisibility(it.isVideo ? View.VISIBLE : View.GONE);
+
+                boolean isSel = selected.containsKey(it.uri);
+                GradientDrawable bd = new GradientDrawable();
+                bd.setColor(isSel ? Color.argb(48, 0, 148, 198) : Color.TRANSPARENT);
+                if (isSel) bd.setStroke(dp(3), COL_ACCENT);
+                border.setBackground(bd);
+
+                badge.setText(isSel ? "✓" : "");
+                badge.setTextColor(Color.WHITE);
+                GradientDrawable bg = new GradientDrawable();
+                bg.setShape(GradientDrawable.OVAL);
+                bg.setColor(isSel ? COL_ACCENT : Color.argb(95, 0, 0, 0));
+                bg.setStroke(dp(2), Color.WHITE);
+                badge.setBackground(bg);
+
+                final String cacheKey = (it.isVideo ? "v_" : "i_") + it.id;
+                iv.setTag(cacheKey);
+                Bitmap cached = thumbCache.get(cacheKey);
+                if (cached != null && !cached.isRecycled()) {
+                    iv.setImageBitmap(cached);
+                } else {
+                    iv.setImageDrawable(null);
+                    imgPool.execute(() -> {
+                        Bitmap bmp = loadGalleryThumb(it);
+                        if (bmp != null) {
+                            thumbCache.put(cacheKey, bmp);
+                            runOnUiThread(() -> {
+                                if (cacheKey.equals(iv.getTag())) iv.setImageBitmap(bmp);
+                            });
+                        }
+                    });
+                }
+                return cell;
+            }
+        };
+        grid.setAdapter(adapter);
+
+        final Runnable applyFilter = () -> {
+            shownItems.clear();
+            for (GalleryItem gi : allItems) {
+                if ("photo".equals(filterMode[0]) && gi.isVideo) continue;
+                if ("video".equals(filterMode[0]) && !gi.isVideo) continue;
+                shownItems.add(gi);
+            }
+            loadingTv.setVisibility(shownItems.isEmpty() ? View.VISIBLE : View.GONE);
+            if (shownItems.isEmpty() && !allItems.isEmpty()) {
+                loadingTv.setText("No matching items");
+            }
+            adapter.notifyDataSetChanged();
+            updateBar.run();
+        };
+
+        View.OnClickListener filterClick = v -> {
+            filterMode[0] = (String) v.getTag();
+            applyFilter.run();
+        };
+        chipAll.setOnClickListener(filterClick);
+        chipPhotos.setOnClickListener(filterClick);
+        chipVideos.setOnClickListener(filterClick);
+
+        grid.setOnItemClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= shownItems.size()) return;
+            GalleryItem it = shownItems.get(position);
+            if (selected.containsKey(it.uri)) selected.remove(it.uri);
+            else selected.put(it.uri, it);
+            adapter.notifyDataSetChanged();
+            updateBar.run();
+        });
+        grid.setOnItemLongClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= shownItems.size()) return false;
+            GalleryItem it = shownItems.get(position);
+            if (!selected.containsKey(it.uri)) selected.put(it.uri, it);
+            adapter.notifyDataSetChanged();
+            updateBar.run();
+            return true;
+        });
+
+        root.addView(grid, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        // Bottom bar
+        final LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.HORIZONTAL);
+        bottom.setGravity(Gravity.CENTER_VERTICAL);
+        bottom.setBackgroundColor(COL_CARD);
+        bottom.setPadding(dp(12), dp(10), dp(12), dp(12));
+
+        selAllBtn.setText("Select All");
+        selAllBtn.setTextColor(COL_ACCENT);
+        selAllBtn.setTextSize(13.5f);
+        selAllBtn.setTypeface(null, Typeface.BOLD);
+        selAllBtn.setPadding(dp(10), dp(8), dp(14), dp(8));
+        selAllBtn.setOnClickListener(v -> {
+            boolean allShownSel = !shownItems.isEmpty();
+            for (GalleryItem gi : shownItems) {
+                if (!selected.containsKey(gi.uri)) { allShownSel = false; break; }
+            }
+            if (allShownSel) {
+                for (GalleryItem gi : shownItems) selected.remove(gi.uri);
+            } else {
+                for (GalleryItem gi : shownItems) selected.put(gi.uri, gi);
+            }
+            adapter.notifyDataSetChanged();
+            updateBar.run();
+        });
+        bottom.addView(selAllBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        sendBtn.setText("Send Selected");
+        sendBtn.setTextColor(Color.WHITE);
+        sendBtn.setTextSize(14);
+        sendBtn.setTypeface(null, Typeface.BOLD);
+        sendBtn.setBackground(roundRect(COL_ACCENT, 0, 12));
+        sendBtn.setPadding(dp(18), dp(10), dp(18), dp(10));
+        sendBtn.setOnClickListener(v -> {
+            if (selected.isEmpty()) return;
+            List<Uri> uris = new ArrayList<>(selected.keySet());
+            dlg.dismiss();
+            DropLaneService s = DropLaneService.getInstance();
+            if (s != null) {
+                s.enqueueUris(uris);
+                Toast.makeText(this, "Queued " + uris.size() + " media item(s) to send", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "Service not ready — please try again", Toast.LENGTH_SHORT).show();
+            }
+        });
+        bottom.addView(sendBtn);
+        root.addView(bottom);
+
+        updateBar.run();
+        dlg.setContentView(root);
+        dlg.show();
+
+        // Load recent images & videos off the UI thread
+        imgPool.execute(() -> {
+            List<GalleryItem> loaded = queryDeviceMedia(300);
+            runOnUiThread(() -> {
+                allItems.clear();
+                allItems.addAll(loaded);
+                if (allItems.isEmpty()) {
+                    loadingTv.setText("No photos or videos found. Tap System Picker.");
+                    loadingTv.setVisibility(View.VISIBLE);
+                } else {
+                    applyFilter.run();
+                }
+            });
+        });
+    }
+
+    private List<GalleryItem> queryDeviceMedia(int maxTotal) {
+        List<GalleryItem> list = new ArrayList<>();
+        String[] proj = new String[]{
+            android.provider.MediaStore.MediaColumns._ID,
+            android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+            android.provider.MediaStore.MediaColumns.DATE_MODIFIED
+        };
+        try (android.database.Cursor c = getContentResolver().query(
+            android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            proj, null, null,
+            android.provider.MediaStore.MediaColumns.DATE_MODIFIED + " DESC"
+        )) {
+            int n = 0;
+            while (c != null && c.moveToNext() && n < maxTotal) {
+                GalleryItem gi = new GalleryItem();
+                gi.id = c.getLong(0);
+                gi.name = c.getString(1);
+                gi.dateSec = c.getLong(2);
+                gi.isVideo = false;
+                gi.uri = android.content.ContentUris.withAppendedId(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, gi.id);
+                list.add(gi);
+                n++;
+            }
+        } catch (Exception ignored) {}
+        try (android.database.Cursor c = getContentResolver().query(
+            android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            proj, null, null,
+            android.provider.MediaStore.MediaColumns.DATE_MODIFIED + " DESC"
+        )) {
+            int n = 0;
+            while (c != null && c.moveToNext() && n < maxTotal) {
+                GalleryItem gi = new GalleryItem();
+                gi.id = c.getLong(0);
+                gi.name = c.getString(1);
+                gi.dateSec = c.getLong(2);
+                gi.isVideo = true;
+                gi.uri = android.content.ContentUris.withAppendedId(android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, gi.id);
+                list.add(gi);
+                n++;
+            }
+        } catch (Exception ignored) {}
+        java.util.Collections.sort(list, (a, b) -> Long.compare(b.dateSec, a.dateSec));
+        if (list.size() > maxTotal) return new ArrayList<>(list.subList(0, maxTotal));
+        return list;
+    }
+
+    @SuppressWarnings("deprecation")
+    private Bitmap loadGalleryThumb(GalleryItem it) {
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                return getContentResolver().loadThumbnail(it.uri, new android.util.Size(256, 256), null);
+            }
+            if (it.isVideo) {
+                return android.provider.MediaStore.Video.Thumbnails.getThumbnail(
+                    getContentResolver(), it.id, android.provider.MediaStore.Video.Thumbnails.MINI_KIND, null
+                );
+            }
+            return android.provider.MediaStore.Images.Thumbnails.getThumbnail(
+                getContentResolver(), it.id, android.provider.MediaStore.Images.Thumbnails.MINI_KIND, null
+            );
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     @Override

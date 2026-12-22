@@ -1483,15 +1483,85 @@ self.addEventListener('fetch', (e) => {
         let Ok(b) = read_json_body::<Body>(req).await else {
             return Ok(json_resp(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Bad JSON" })));
         };
-        let mut st = state.lock().unwrap();
-        let mut msgs = b.messages;
-        msgs.sort_by(|a, b| b.ts.cmp(&a.ts));
-        if msgs.len() > 1000 {
-            msgs.truncate(1000);
+        let now = now_ms();
+        let mut new_otps: Vec<(String, String, String, String, u64)> = Vec::new();
+        let count = {
+            let mut st = state.lock().unwrap();
+            let prev_ids: std::collections::HashSet<String> =
+                st.sms_messages.iter().map(|m| m.id.clone()).collect();
+            let had_prev = !prev_ids.is_empty();
+            let mut msgs = b.messages;
+            msgs.sort_by(|a, b| b.ts.cmp(&a.ts));
+            if msgs.len() > 1000 {
+                msgs.truncate(1000);
+            }
+            // Detect OTPs in newly arrived incoming SMS (msg_type == 1) even if NotificationListener is off/redacted
+            for m in msgs.iter().take(15) {
+                if m.msg_type != 1 {
+                    continue;
+                }
+                let is_new = if had_prev {
+                    !prev_ids.contains(&m.id)
+                } else {
+                    now.saturating_sub(m.ts) < 5 * 60 * 1000
+                };
+                if !is_new {
+                    continue;
+                }
+                let sender = if !m.contact_name.trim().is_empty() {
+                    m.contact_name.trim().to_string()
+                } else if !m.address.trim().is_empty() {
+                    m.address.trim().to_string()
+                } else {
+                    "SMS".to_string()
+                };
+                let combined = format!("{sender} {}", m.body);
+                if let Some(code) = extract_otp(&combined) {
+                    let already = st.phone_notifications.iter().take(10).any(|n| {
+                        n.otp.as_deref() == Some(code.as_str())
+                            && (n.text == m.body || m.ts.saturating_sub(n.ts) < 60_000)
+                    });
+                    if !already {
+                        let item = PhoneNotification {
+                            id: next_id("ntf"),
+                            app: "SMS".to_string(),
+                            title: sender.clone(),
+                            text: m.body.clone(),
+                            ts: if m.ts > 0 { m.ts } else { now },
+                            otp: Some(code.clone()),
+                            kind: "otp".to_string(),
+                        };
+                        st.phone_notifications.insert(0, item.clone());
+                        if st.phone_notifications.len() > 60 {
+                            st.phone_notifications.truncate(60);
+                        }
+                        let all_notifs = st.phone_notifications.clone();
+                        st.emit_sse(
+                            "phone_notifs_updated",
+                            serde_json::json!({ "notifications": all_notifs, "latest": item }),
+                        );
+                        st.emit_sse(
+                            "otp_detected",
+                            serde_json::json!({
+                                "otp": code,
+                                "app": "SMS",
+                                "title": sender,
+                                "text": m.body,
+                                "ts": item.ts
+                            }),
+                        );
+                        new_otps.push(("SMS".to_string(), sender, m.body.clone(), code, item.ts));
+                    }
+                }
+            }
+            st.sms_messages = msgs.clone();
+            st.emit_sse("sms_updated", serde_json::json!({ "messages": msgs }));
+            st.sms_messages.len()
+        };
+        for (src_app, _, _, code, _) in new_otps {
+            win::show_windows_toast(&format!("DropLane • OTP ({src_app})"), &format!("Code: {code}"));
         }
-        st.sms_messages = msgs.clone();
-        st.emit_sse("sms_updated", serde_json::json!({ "messages": msgs }));
-        return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true, "count": st.sms_messages.len() })));
+        return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true, "count": count })));
     }
 
     if is_host && method == Method::POST && path == "/api/phone/sync-sms-request" {
@@ -2155,17 +2225,75 @@ self.addEventListener('fetch', (e) => {
         }
     }
 
+    if is_host && method == Method::POST && path == "/api/phone/pick-dest" {
+        let default_dir = state.lock().unwrap().config.save_dir.clone();
+        let picked = tokio::task::spawn_blocking(move || {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("Choose destination folder for files from Phone");
+            let def_path = PathBuf::from(&default_dir);
+            if def_path.is_dir() {
+                dlg = dlg.set_directory(&def_path);
+            }
+            dlg.pick_folder().map(|p| p.to_string_lossy().to_string())
+        })
+        .await
+        .ok()
+        .flatten();
+        return match picked {
+            Some(dir) => Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true, "cancelled": false, "dir": dir }))),
+            None => Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": false, "cancelled": true }))),
+        };
+    }
+
+    if is_host && method == Method::POST && path == "/api/phone/pull/cancel" {
+        #[derive(Deserialize, Default)]
+        struct Body {
+            job_id: Option<String>,
+            transfer_id: Option<String>,
+        }
+        let b = read_json_body::<Body>(req).await.unwrap_or_default();
+        let mut cancelled_count = 0usize;
+        {
+            let st = state.lock().unwrap();
+            if let Some(jid) = b.job_id.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(flag) = st.pull_cancels.get(jid) {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    cancelled_count += 1;
+                }
+            }
+            if let Some(tid) = b.transfer_id.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(flag) = st.pull_cancels.get(tid) {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    cancelled_count += 1;
+                }
+            }
+            if b.job_id.as_deref().unwrap_or("").is_empty() && b.transfer_id.as_deref().unwrap_or("").is_empty() {
+                for flag in st.pull_cancels.values() {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    cancelled_count += 1;
+                }
+            }
+        }
+        return Ok(json_resp(
+            StatusCode::OK,
+            serde_json::json!({ "ok": true, "cancelled": cancelled_count > 0, "count": cancelled_count }),
+        ));
+    }
+
     if is_host && method == Method::POST && path == "/api/phone/pull" {
         #[derive(Deserialize)]
         struct Body {
             dev: String,
             path: String,
             name: String,
+            dest_dir: Option<String>,
+            expected_size: Option<u64>,
+            job_id: Option<String>,
         }
         let Ok(b) = read_json_body::<Body>(req).await else {
             return Ok(json_resp(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Bad JSON" })));
         };
-        let (dev_opt, save_dir) = {
+        let (dev_opt, default_save_dir) = {
             let st = state.lock().unwrap();
             let d = st
                 .device_views()
@@ -2176,47 +2304,201 @@ self.addEventListener('fetch', (e) => {
         let Some(dev) = dev_opt else {
             return Ok(json_resp(StatusCode::BAD_REQUEST, serde_json::json!({ "error": "Phone offline" })));
         };
+        let save_dir = if let Some(custom) = b.dest_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            PathBuf::from(custom)
+        } else {
+            let def_for_dlg = default_save_dir.clone();
+            let picked = tokio::task::spawn_blocking(move || {
+                let mut dlg = rfd::FileDialog::new()
+                    .set_title("Choose destination folder for file from Phone");
+                if def_for_dlg.is_dir() {
+                    dlg = dlg.set_directory(&def_for_dlg);
+                }
+                dlg.pick_folder()
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(chosen) = picked else {
+                return Ok(json_resp(
+                    StatusCode::OK,
+                    serde_json::json!({ "ok": false, "cancelled": true }),
+                ));
+            };
+            chosen
+        };
         let enc_path = percent_encoding::utf8_percent_encode(&b.path, percent_encoding::NON_ALPHANUMERIC).to_string();
         let uri_path = format!("/file?path={enc_path}");
-        let clean_name = sanitize_rel_path(&b.name);
+        let safe_name = ensure_filename_with_ext(&b.name, None);
+        let clean_name = sanitize_rel_path(&safe_name);
         let dest = unique_dest_path(&save_dir.join(&clean_name));
         if let Some(p) = dest.parent() {
             let _ = std::fs::create_dir_all(p);
         }
-        match phone_http_download_to_file(&dev.ip, dev.phone_port, &uri_path, &dest).await {
-            Ok((bytes_saved, speed_bps)) => {
-                let mut st = state.lock().unwrap();
-                st.stats.files_transferred += 1;
-                st.stats.bytes_transferred += bytes_saved;
-                if speed_bps > st.stats.peak_speed_bps {
-                    st.stats.peak_speed_bps = speed_bps;
-                }
-                let tr = TransferRecord {
-                    id: next_id("tr"),
-                    direction: "receive".to_string(),
-                    name: b.name.clone(),
-                    size: bytes_saved,
-                    received_bytes: bytes_saved,
-                    speed_bps,
-                    status: "done".to_string(),
-                    peer_name: dev.name,
-                    saved_path: Some(dest.to_string_lossy().to_string()),
-                    ts: now_ms(),
+        let transfer_id = next_id("tr");
+        let job_id = b.job_id.clone().unwrap_or_else(|| transfer_id.clone());
+        let expected_size = b.expected_size.unwrap_or(0);
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut st = state.lock().unwrap();
+            st.pull_cancels.insert(transfer_id.clone(), Arc::clone(&cancel_flag));
+            st.pull_cancels.insert(job_id.clone(), Arc::clone(&cancel_flag));
+            st.push_transfer(TransferRecord {
+                id: transfer_id.clone(),
+                direction: "receive".to_string(),
+                name: safe_name.clone(),
+                size: expected_size,
+                received_bytes: 0,
+                speed_bps: 0,
+                status: "active".to_string(),
+                peer_name: dev.name.clone(),
+                saved_path: None,
+                ts: now_ms(),
+            });
+            let transfers = st.transfers.clone();
+            st.emit_sse("transfers_updated", serde_json::json!({ "transfers": transfers }));
+            st.emit_sse(
+                "phone_pull_progress",
+                serde_json::json!({
+                    "job_id": job_id,
+                    "transfer_id": transfer_id,
+                    "name": safe_name,
+                    "received": 0,
+                    "total": expected_size,
+                    "speed_bps": 0,
+                    "pct": 0,
+                    "status": "active"
+                }),
+            );
+        }
+        let st_prog = Arc::clone(&state);
+        let tid_prog = transfer_id.clone();
+        let jid_prog = job_id.clone();
+        let name_prog = safe_name.clone();
+        let res = phone_http_download_to_file(
+            &dev.ip,
+            dev.phone_port,
+            &uri_path,
+            &dest,
+            expected_size,
+            Arc::clone(&cancel_flag),
+            move |received, total, speed_bps| {
+                let pct = if total > 0 {
+                    ((received as f64 / total as f64) * 100.0).min(100.0).round() as u64
+                } else {
+                    0
                 };
-                st.push_transfer(tr);
+                let mut st = st_prog.lock().unwrap();
+                if let Some(tr) = st.transfers.iter_mut().find(|t| t.id == tid_prog) {
+                    if total > 0 {
+                        tr.size = total;
+                    }
+                    tr.received_bytes = received;
+                    tr.speed_bps = speed_bps;
+                }
+                let transfers = st.transfers.clone();
+                st.emit_sse("transfers_updated", serde_json::json!({ "transfers": transfers }));
+                st.emit_sse(
+                    "phone_pull_progress",
+                    serde_json::json!({
+                        "job_id": jid_prog,
+                        "transfer_id": tid_prog,
+                        "name": name_prog,
+                        "received": received,
+                        "total": total,
+                        "speed_bps": speed_bps,
+                        "pct": pct,
+                        "status": "active"
+                    }),
+                );
+            },
+        )
+        .await;
+        match res {
+            Ok((bytes_saved, speed_bps)) => {
+                let saved_str = dest.to_string_lossy().to_string();
+                let mut st = state.lock().unwrap();
+                st.pull_cancels.remove(&transfer_id);
+                st.pull_cancels.remove(&job_id);
+                st.record_stat(bytes_saved, speed_bps);
+                if let Some(tr) = st.transfers.iter_mut().find(|t| t.id == transfer_id) {
+                    tr.size = bytes_saved;
+                    tr.received_bytes = bytes_saved;
+                    tr.speed_bps = speed_bps;
+                    tr.status = "done".to_string();
+                    tr.saved_path = Some(saved_str.clone());
+                }
                 let transfers = st.transfers.clone();
                 let stats = st.stats.clone();
                 st.emit_sse("transfers_updated", serde_json::json!({ "transfers": transfers, "stats": stats }));
                 st.emit_sse(
+                    "phone_pull_progress",
+                    serde_json::json!({
+                        "job_id": job_id,
+                        "transfer_id": transfer_id,
+                        "name": safe_name,
+                        "received": bytes_saved,
+                        "total": bytes_saved,
+                        "speed_bps": speed_bps,
+                        "pct": 100,
+                        "status": "done",
+                        "direction": "receive",
+                        "saved_path": saved_str
+                    }),
+                );
+                st.emit_sse(
                     "receive_done",
-                    serde_json::json!({ "name": b.name, "saved_path": dest.to_string_lossy().to_string() }),
+                    serde_json::json!({ "name": safe_name, "saved_path": saved_str, "from_phone_explorer": true }),
                 );
                 return Ok(json_resp(
                     StatusCode::OK,
-                    serde_json::json!({ "ok": true, "saved_path": dest.to_string_lossy(), "bytes": bytes_saved, "speed_bps": speed_bps }),
+                    serde_json::json!({ "ok": true, "saved_path": saved_str, "bytes": bytes_saved, "speed_bps": speed_bps, "dest_dir": save_dir.to_string_lossy() }),
                 ));
             }
-            Err(e) => return Ok(json_resp(StatusCode::BAD_GATEWAY, serde_json::json!({ "error": e }))),
+            Err(e) if e == "__CANCELLED__" => {
+                let _ = std::fs::remove_file(&dest);
+                let mut st = state.lock().unwrap();
+                st.pull_cancels.remove(&transfer_id);
+                st.pull_cancels.remove(&job_id);
+                st.update_transfer_progress(&transfer_id, 0, 0, "cancelled", None);
+                let transfers = st.transfers.clone();
+                st.emit_sse("transfers_updated", serde_json::json!({ "transfers": transfers }));
+                st.emit_sse(
+                    "phone_pull_progress",
+                    serde_json::json!({
+                        "job_id": job_id,
+                        "transfer_id": transfer_id,
+                        "name": safe_name,
+                        "status": "cancelled",
+                        "direction": "receive"
+                    }),
+                );
+                return Ok(json_resp(
+                    StatusCode::OK,
+                    serde_json::json!({ "ok": false, "cancelled": true }),
+                ));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&dest);
+                let mut st = state.lock().unwrap();
+                st.pull_cancels.remove(&transfer_id);
+                st.pull_cancels.remove(&job_id);
+                st.update_transfer_progress(&transfer_id, 0, 0, "error", None);
+                let transfers = st.transfers.clone();
+                st.emit_sse("transfers_updated", serde_json::json!({ "transfers": transfers }));
+                st.emit_sse(
+                    "phone_pull_progress",
+                    serde_json::json!({
+                        "job_id": job_id,
+                        "transfer_id": transfer_id,
+                        "name": safe_name,
+                        "status": "error",
+                        "direction": "receive",
+                        "error": e
+                    }),
+                );
+                return Ok(json_resp(StatusCode::BAD_GATEWAY, serde_json::json!({ "ok": false, "error": e })));
+            }
         }
     }
 
@@ -2597,8 +2879,10 @@ self.addEventListener('fetch', (e) => {
                 PathBuf::from(&st.config.save_dir)
             }
         };
-        win::open_folder_in_explorer(&target);
-        return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true })));
+        match win::try_open_folder_in_explorer(&target) {
+            Ok(()) => return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true }))),
+            Err(e) => return Ok(json_resp(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({ "ok": false, "error": e }))),
+        }
     }
 
     if is_host && method == Method::POST && path == "/api/open-file" {
@@ -2607,15 +2891,19 @@ self.addEventListener('fetch', (e) => {
             path: String,
             reveal: Option<bool>,
         }
-        if let Ok(b) = read_json_body::<Body>(req).await {
-            let p = PathBuf::from(&b.path);
-            if b.reveal.unwrap_or(true) {
-                win::reveal_file_in_explorer(&p);
-            } else {
-                let _ = open::that(&p);
-            }
-        }
-        return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true })));
+        let Ok(b) = read_json_body::<Body>(req).await else {
+            return Ok(json_resp(StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "error": "Bad JSON" })));
+        };
+        let p = PathBuf::from(&b.path);
+        let res = if b.reveal.unwrap_or(true) {
+            win::try_reveal_file_in_explorer(&p)
+        } else {
+            win::try_open_file_default(&p)
+        };
+        return match res {
+            Ok(()) => Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true }))),
+            Err(e) => Ok(json_resp(StatusCode::NOT_FOUND, serde_json::json!({ "ok": false, "error": e }))),
+        };
     }
 
     if is_host && method == Method::POST && path == "/api/window/show" {
@@ -2694,8 +2982,38 @@ self.addEventListener('fetch', (e) => {
 
     if method == Method::POST && path == "/api/upload/stream" {
         let q = parse_query(req.uri());
-        let raw_name = q.get("name").cloned().unwrap_or_else(|| "file.bin".to_string());
-        let raw_rel = q.get("rel").cloned().unwrap_or_else(|| raw_name.clone());
+        let content_type_hdr = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let raw_name = q
+            .get("name")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_default();
+        let raw_rel_q = q
+            .get("rel")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| raw_name.clone());
+        let raw_name_resolved = ensure_filename_with_ext(
+            if raw_name.is_empty() { &raw_rel_q } else { &raw_name },
+            content_type_hdr.as_deref(),
+        );
+        let raw_rel = if raw_rel_q.is_empty() {
+            raw_name_resolved.clone()
+        } else {
+            // Preserve folder prefix from rel while applying resolved filename/extension
+            let mut pb = sanitize_rel_path(&raw_rel_q);
+            let rel_fname = pb.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let rel_has_ext = Path::new(rel_fname).extension().and_then(|e| e.to_str()).map(|e| !e.is_empty()).unwrap_or(false);
+            let resolved_has_ext = Path::new(&raw_name_resolved).extension().and_then(|e| e.to_str()).map(|e| !e.is_empty()).unwrap_or(false);
+            if rel_fname.is_empty() || (!rel_has_ext && resolved_has_ext) || (rel_fname.eq_ignore_ascii_case("file.bin") && !raw_name_resolved.eq_ignore_ascii_case("file.bin")) {
+                pb.set_file_name(&raw_name_resolved);
+            }
+            pb.to_string_lossy().replace('\\', "/")
+        };
         let total_size: u64 = q
             .get("size")
             .and_then(|s| s.parse().ok())
@@ -2718,7 +3036,8 @@ self.addEventListener('fetch', (e) => {
         let clean_name = clean_rel
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "file.bin".to_string());
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| raw_name_resolved.clone());
 
         let (save_dir, skip_dupes, blocked) = {
             let mut st = state.lock().unwrap();
@@ -3575,11 +3894,18 @@ self.addEventListener('fetch', (e) => {
 
     if method == Method::POST && path == "/api/chat/media" {
         let q = parse_query(req.uri());
-        let raw_name = q.get("name").cloned().unwrap_or_else(|| "file.bin".to_string());
-        let clean_name = sanitize_rel_path(&raw_name)
+        let content_type_hdr = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let raw_name = q.get("name").cloned().unwrap_or_default();
+        let resolved_name = ensure_filename_with_ext(&raw_name, content_type_hdr.as_deref());
+        let clean_name = sanitize_rel_path(&resolved_name)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "file.bin".to_string());
+            .filter(|s| !s.is_empty())
+            .unwrap_or(resolved_name);
         let ext_lower = Path::new(&clean_name)
             .extension()
             .and_then(|e| e.to_str())
@@ -4185,7 +4511,17 @@ self.addEventListener('fetch', (e) => {
                 return Ok(stream_folder_zip_response(item.disk_path, item.name));
             }
             let preview = parse_query(req.uri()).get("preview").map(|v| v == "1").unwrap_or(false);
-            return Ok(stream_file_response(&req, &item.disk_path, &item.name, preview).await);
+            if preview {
+                return Ok(stream_file_response(&req, &item.disk_path, &item.name, true).await);
+            }
+            return Ok(stream_offer_file_with_progress(
+                &req,
+                &item.disk_path,
+                &item.name,
+                Arc::clone(&state),
+                format!("send_{offer_id}_{item_id}"),
+            )
+            .await);
         }
     }
 
@@ -4196,6 +4532,11 @@ self.addEventListener('fetch', (e) => {
 }
 
 async fn phone_http_open(ip: &str, port: u16, uri_path: &str) -> Result<(u16, TcpStream, Vec<u8>), String> {
+    let (status, _len, stream, leftover) = phone_http_open_with_len(ip, port, uri_path).await?;
+    Ok((status, stream, leftover))
+}
+
+async fn phone_http_open_with_len(ip: &str, port: u16, uri_path: &str) -> Result<(u16, u64, TcpStream, Vec<u8>), String> {
     let mut stream = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         TcpStream::connect(format!("{ip}:{port}")),
@@ -4234,8 +4575,18 @@ async fn phone_http_open(ip: &str, port: u16, uri_path: &str) -> Result<(u16, Tc
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(200);
+    let mut content_len: u64 = 0;
+    for line in hdr_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(n) = v.trim().parse::<u64>() {
+                    content_len = n;
+                }
+            }
+        }
+    }
     let leftover = hdr_buf[split_idx + 4..].to_vec();
-    Ok((status, stream, leftover))
+    Ok((status, content_len, stream, leftover))
 }
 
 async fn phone_http_get_bytes(ip: &str, port: u16, uri_path: &str) -> Result<(u16, Vec<u8>), String> {
@@ -4251,17 +4602,191 @@ async fn phone_http_get_bytes(ip: &str, port: u16, uri_path: &str) -> Result<(u1
     Ok((status, body))
 }
 
-async fn phone_http_download_to_file(
+async fn stream_offer_file_with_progress(
+    req: &Request<Incoming>,
+    disk_path: &Path,
+    display_name: &str,
+    state: SharedState,
+    job_id: String,
+) -> Response<BoxBody> {
+    let Ok(mut file) = tokio::fs::File::open(disk_path).await else {
+        return json_resp(StatusCode::NOT_FOUND, serde_json::json!({ "error": "File missing" }));
+    };
+    let Ok(meta) = file.metadata().await else {
+        return json_resp(StatusCode::NOT_FOUND, serde_json::json!({ "error": "Stat failed" }));
+    };
+    let total = meta.len();
+    let mut start = 0u64;
+    let mut end = total.saturating_sub(1);
+    let mut partial = false;
+    if let Some(range_hdr) = req.headers().get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+            if let Some((s, e)) = spec.split_once('-') {
+                if let Ok(sv) = s.parse::<u64>() {
+                    start = sv.min(total.saturating_sub(1));
+                    partial = true;
+                }
+                if !e.is_empty() {
+                    if let Ok(ev) = e.parse::<u64>() {
+                        end = ev.min(total.saturating_sub(1));
+                    }
+                }
+            }
+        }
+    }
+    let len = if total == 0 { 0 } else { end.saturating_sub(start) + 1 };
+    if start > 0 {
+        let _ = file.seek(SeekFrom::Start(start)).await;
+    }
+
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saved_path_str = disk_path.to_string_lossy().to_string();
+    let name_owned = display_name.to_string();
+    {
+        let mut st = state.lock().unwrap();
+        st.pull_cancels.insert(job_id.clone(), Arc::clone(&cancel_flag));
+        st.emit_sse(
+            "phone_pull_progress",
+            serde_json::json!({
+                "job_id": job_id,
+                "name": name_owned,
+                "received": 0,
+                "total": len,
+                "speed_bps": 0,
+                "pct": 0,
+                "status": "active",
+                "direction": "send",
+                "saved_path": saved_path_str
+            }),
+        );
+    }
+
+    let (tx, body_rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(16);
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let mut last_emit = std::time::Instant::now();
+        let mut remaining = len;
+        let mut sent = 0u64;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut was_cancelled = false;
+        let mut had_err = false;
+        while remaining > 0 {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                was_cancelled = true;
+                break;
+            }
+            let want = (remaining as usize).min(buf.len());
+            match file.read(&mut buf[..want]).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    remaining -= n as u64;
+                    sent += n as u64;
+                    if tx
+                        .send(Ok(Frame::data(Bytes::copy_from_slice(&buf[..n]))))
+                        .await
+                        .is_err()
+                    {
+                        had_err = true;
+                        break;
+                    }
+                    if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                        last_emit = std::time::Instant::now();
+                        let secs = started.elapsed().as_secs_f64().max(0.05);
+                        let speed = (sent as f64 / secs) as u64;
+                        let pct = if len > 0 { ((sent as f64 / len as f64) * 100.0).min(100.0).round() as u64 } else { 100 };
+                        let st = state.lock().unwrap();
+                        st.emit_sse(
+                            "phone_pull_progress",
+                            serde_json::json!({
+                                "job_id": job_id,
+                                "name": name_owned,
+                                "received": sent,
+                                "total": len,
+                                "speed_bps": speed,
+                                "pct": pct,
+                                "status": "active",
+                                "direction": "send",
+                                "saved_path": saved_path_str
+                            }),
+                        );
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    had_err = true;
+                    break;
+                }
+            }
+        }
+        let secs = started.elapsed().as_secs_f64().max(0.001);
+        let speed = (sent as f64 / secs) as u64;
+        let mut st = state.lock().unwrap();
+        st.pull_cancels.remove(&job_id);
+        let final_status = if was_cancelled { "cancelled" } else if had_err { "error" } else { "done" };
+        if !had_err && !was_cancelled {
+            st.record_stat(sent, speed);
+        }
+        st.emit_sse(
+            "phone_pull_progress",
+            serde_json::json!({
+                "job_id": job_id,
+                "name": name_owned,
+                "received": sent,
+                "total": len,
+                "speed_bps": speed,
+                "pct": if final_status == "done" { 100 } else { 0 },
+                "status": final_status,
+                "direction": "send",
+                "saved_path": saved_path_str
+            }),
+        );
+    });
+
+    let encoded = percent_encoding::utf8_percent_encode(
+        display_name,
+        percent_encoding::NON_ALPHANUMERIC,
+    )
+    .to_string();
+    let mut builder = Response::builder()
+        .status(if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
+        .header(header::CONTENT_TYPE, mime_for_path(disk_path))
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename*=UTF-8''{encoded}"),
+        );
+    if partial && total > 0 {
+        builder = builder.header(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total}"),
+        );
+    }
+    builder.body(ChannelBody { rx: body_rx }.boxed()).unwrap()
+}
+
+async fn phone_http_download_to_file<F>(
     ip: &str,
     port: u16,
     uri_path: &str,
     dest: &Path,
-) -> Result<(u64, u64), String> {
+    expected_size: u64,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    mut on_progress: F,
+) -> Result<(u64, u64), String>
+where
+    F: FnMut(u64, u64, u64),
+{
     let started = std::time::Instant::now();
-    let (status, mut stream, leftover) = phone_http_open(ip, port, uri_path).await?;
+    let mut last_emit = std::time::Instant::now();
+    let (status, content_len, mut stream, leftover) = phone_http_open_with_len(ip, port, uri_path).await?;
     if status >= 400 {
         return Err(format!("Phone returned HTTP {status}"));
     }
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("__CANCELLED__".to_string());
+    }
+    let total_expected = if content_len > 0 { content_len } else { expected_size };
     let f = std::fs::File::create(dest).map_err(|e| format!("Create file failed: {e}"))?;
     let mut writer = std::io::BufWriter::with_capacity(512 * 1024, f);
     let mut total: u64 = 0;
@@ -4271,17 +4796,107 @@ async fn phone_http_download_to_file(
     }
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        let n = stream.read(&mut buf).await.map_err(|e| format!("Read failed: {e}"))?;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            drop(writer);
+            drop(stream);
+            return Err("__CANCELLED__".to_string());
+        }
+        let read_res = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            stream.read(&mut buf),
+        )
+        .await
+        .map_err(|_| "Read timeout".to_string())?;
+        let n = read_res.map_err(|e| format!("Read failed: {e}"))?;
         if n == 0 {
             break;
         }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            drop(writer);
+            drop(stream);
+            return Err("__CANCELLED__".to_string());
+        }
         writer.write_all(&buf[..n]).map_err(|e| format!("Write failed: {e}"))?;
         total += n as u64;
+        if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+            last_emit = std::time::Instant::now();
+            let secs = started.elapsed().as_secs_f64().max(0.05);
+            let speed = (total as f64 / secs) as u64;
+            on_progress(total, total_expected.max(total), speed);
+        }
     }
     writer.flush().map_err(|e| format!("Flush failed: {e}"))?;
     let secs = started.elapsed().as_secs_f64().max(0.001);
     let speed = (total as f64 / secs) as u64;
+    on_progress(total, total_expected.max(total), speed);
     Ok((total, speed))
+}
+
+fn ext_from_content_type(ct: &str) -> Option<&'static str> {
+    let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match base.as_str() {
+        "application/pdf" => Some("pdf"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/heic" => Some("heic"),
+        "image/heif" => Some("heif"),
+        "image/bmp" => Some("bmp"),
+        "image/svg+xml" => Some("svg"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "video/quicktime" => Some("mov"),
+        "video/x-matroska" => Some("mkv"),
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/wav" | "audio/x-wav" => Some("wav"),
+        "audio/ogg" => Some("ogg"),
+        "audio/mp4" | "audio/x-m4a" | "audio/aac" => Some("m4a"),
+        "audio/flac" => Some("flac"),
+        "text/plain" => Some("txt"),
+        "text/csv" => Some("csv"),
+        "text/html" => Some("html"),
+        "application/json" => Some("json"),
+        "application/zip" => Some("zip"),
+        "application/x-rar-compressed" | "application/vnd.rar" => Some("rar"),
+        "application/x-7z-compressed" => Some("7z"),
+        "application/vnd.android.package-archive" => Some("apk"),
+        "application/msword" => Some("doc"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => Some("docx"),
+        "application/vnd.ms-excel" => Some("xls"),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => Some("xlsx"),
+        "application/vnd.ms-powerpoint" => Some("ppt"),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => Some("pptx"),
+        _ => None,
+    }
+}
+
+fn ensure_filename_with_ext(raw_name: &str, content_type: Option<&str>) -> String {
+    let trimmed = raw_name.trim().trim_matches('"');
+    let base_name = if trimmed.is_empty() {
+        format!("file_{}", now_ms())
+    } else {
+        trimmed.to_string()
+    };
+    let lower = base_name.to_ascii_lowercase();
+    let has_real_ext = Path::new(&base_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| !e.is_empty() && !e.eq_ignore_ascii_case("bin"))
+        .unwrap_or(false);
+    if has_real_ext {
+        return base_name;
+    }
+    if let Some(ct_ext) = content_type.and_then(ext_from_content_type) {
+        if lower.ends_with(".bin") && base_name.len() > 4 {
+            let stem = &base_name[..base_name.len() - 4];
+            return format!("{stem}.{ct_ext}");
+        }
+        if !lower.contains('.') {
+            return format!("{base_name}.{ct_ext}");
+        }
+    }
+    base_name
 }
 
 fn split_peer_url_and_key(raw: &str) -> (String, String) {
@@ -4340,7 +4955,47 @@ fn extract_otp(text: &str) -> Option<String> {
         || lower.contains("passcode")
         || lower.contains("one-time")
         || lower.contains("one time")
-        || lower.contains("security");
+        || lower.contains("security")
+        || lower.contains("2fa")
+        || lower.contains("mfa")
+        || lower.contains("auth")
+        || lower.contains("login")
+        || lower.contains("sign in")
+        || lower.contains("sign-in")
+        || lower.contains("is your")
+        || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("valid for")
+        || lower.contains("bkash")
+        || lower.contains("nagad")
+        || lower.contains("rocket")
+        || text.contains("ওটিপি")
+        || text.contains("কোড");
+    if !has_kw {
+        return None;
+    }
+    // Check hyphenated/spaced 6-digit OTPs first (e.g. 123-456 or 123 456)
+    let chars: Vec<char> = text.chars().collect();
+    for i in 0..chars.len().saturating_sub(6) {
+        let sep = chars[i + 3];
+        if (sep == '-' || sep == ' ')
+            && chars[i].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit()
+            && chars[i + 2].is_ascii_digit()
+            && chars[i + 4].is_ascii_digit()
+            && chars[i + 5].is_ascii_digit()
+            && chars[i + 6].is_ascii_digit()
+        {
+            let before_ok = i == 0 || !chars[i - 1].is_ascii_digit();
+            let after_ok = i + 7 >= chars.len() || !chars[i + 7].is_ascii_digit();
+            if before_ok && after_ok {
+                return Some(format!(
+                    "{}{}{}{}{}{}",
+                    chars[i], chars[i + 1], chars[i + 2], chars[i + 4], chars[i + 5], chars[i + 6]
+                ));
+            }
+        }
+    }
     let mut digits = String::new();
     let mut candidates: Vec<String> = Vec::new();
     for ch in text.chars() {
@@ -4356,11 +5011,8 @@ fn extract_otp(text: &str) -> Option<String> {
     if (4..=8).contains(&digits.len()) {
         candidates.push(digits);
     }
-    if has_kw {
-        let first = candidates.first().cloned();
-        return candidates.into_iter().find(|c| c.len() == 6).or(first);
-    }
-    None
+    let first = candidates.first().cloned();
+    candidates.into_iter().find(|c| c.len() == 6).or(first)
 }
 
 fn cleanup_old_chat_media(st: &mut AppState) -> usize {

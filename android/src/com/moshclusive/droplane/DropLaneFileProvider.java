@@ -17,20 +17,49 @@ public class DropLaneFileProvider extends ContentProvider {
     public static final String AUTHORITY = "com.moshclusive.droplane.files";
 
     public static Uri uriForFile(File file) {
+        try {
+            File extRoot = Environment.getExternalStorageDirectory();
+            String extCanon = extRoot.getCanonicalPath();
+            String fileCanon = file.getCanonicalPath();
+            if (fileCanon.startsWith(extCanon + File.separator)) {
+                String rel = fileCanon.substring(extCanon.length() + 1).replace('\\', '/');
+                return new Uri.Builder()
+                    .scheme("content")
+                    .authority(AUTHORITY)
+                    .appendPath("ext")
+                    .appendEncodedPath(Uri.encode(rel, "/"))
+                    .build();
+            }
+        } catch (IOException ignored) {}
         return new Uri.Builder()
             .scheme("content")
             .authority(AUTHORITY)
-            .path(file.getName())
+            .appendPath("dl")
+            .appendPath(file.getName())
             .build();
     }
 
     private File resolveSafe(Uri uri) throws FileNotFoundException {
-        String seg = uri.getLastPathSegment();
-        if (seg == null || seg.isEmpty()) throw new FileNotFoundException();
-        File base = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropLane");
-        File target = new File(base, new File(seg).getName());
+        String rawPath = uri.getPath();
+        if (rawPath == null || rawPath.isEmpty()) throw new FileNotFoundException();
+        String rel = rawPath.startsWith("/") ? rawPath.substring(1) : rawPath;
+        File base;
+        String targetRel;
+        if (rel.startsWith("ext/")) {
+            base = Environment.getExternalStorageDirectory();
+            targetRel = rel.substring(4);
+        } else if (rel.startsWith("dl/")) {
+            base = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropLane");
+            targetRel = rel.substring(3);
+        } else {
+            base = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropLane");
+            targetRel = new File(rel).getName();
+        }
+        File target = new File(base, targetRel);
         try {
-            if (!target.getCanonicalPath().startsWith(base.getCanonicalPath())) {
+            String baseCanon = base.getCanonicalPath();
+            String targetCanon = target.getCanonicalPath();
+            if (!targetCanon.equals(baseCanon) && !targetCanon.startsWith(baseCanon + File.separator)) {
                 throw new FileNotFoundException();
             }
         } catch (IOException e) {
@@ -44,6 +73,7 @@ public class DropLaneFileProvider extends ContentProvider {
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
         File f = resolveSafe(uri);
+        if (!f.exists() || !f.isFile()) throw new FileNotFoundException(f.getAbsolutePath());
         return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
@@ -52,9 +82,10 @@ public class DropLaneFileProvider extends ContentProvider {
         String seg = uri.getLastPathSegment();
         if (seg != null) {
             int dot = seg.lastIndexOf('.');
-            if (dot >= 0) {
-                String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(seg.substring(dot + 1).toLowerCase());
-                if (mime != null) return mime;
+            if (dot >= 0 && dot + 1 < seg.length()) {
+                String ext = seg.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+                String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                if (mime != null && !mime.isEmpty()) return mime;
             }
         }
         return "application/octet-stream";

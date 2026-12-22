@@ -241,34 +241,96 @@ pub fn set_autostart_enabled(enable: bool) -> bool {
     is_autostart_enabled()
 }
 
-pub fn open_folder_in_explorer(path: &Path) {
-    let _ = std::fs::create_dir_all(path);
+pub fn clean_windows_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = if let Some(s) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{s}")
+    } else if let Some(s) = raw.strip_prefix(r"\\?\") {
+        s.to_string()
+    } else {
+        raw
+    };
+    PathBuf::from(stripped)
+}
+
+pub fn try_open_file_default(path: &Path) -> Result<(), String> {
+    let clean = clean_windows_path(path);
+    if !clean.exists() {
+        return Err(format!("File not found: {}", clean.display()));
+    }
     #[cfg(windows)]
     {
-        let _ = Command::new("explorer.exe").arg(path).spawn();
+        if open::that(&clean).is_ok() {
+            return Ok(());
+        }
+        // Fallback via ShellExecuteW / explorer for stubborn file associations or Unicode paths
+        let arg = clean.to_string_lossy().to_string();
+        if Command::new("explorer.exe").arg(&arg).spawn().is_ok() {
+            return Ok(());
+        }
+        return Err(format!("Could not open file: {}", clean.display()));
     }
     #[cfg(not(windows))]
     {
-        let _ = open::that(path);
+        open::that(&clean).map_err(|e| format!("Could not open file: {e}"))
     }
 }
 
-pub fn reveal_file_in_explorer(path: &Path) {
+pub fn try_open_folder_in_explorer(path: &Path) -> Result<(), String> {
+    let clean = clean_windows_path(path);
+    if !clean.exists() {
+        std::fs::create_dir_all(&clean).map_err(|e| format!("Cannot create folder: {e}"))?;
+    }
     #[cfg(windows)]
     {
-        if path.exists() {
-            let arg = format!("/select,\"{}\"", path.to_string_lossy());
-            let _ = Command::new("explorer.exe").raw_arg(arg).spawn();
-        } else if let Some(parent) = path.parent() {
-            open_folder_in_explorer(parent);
+        if Command::new("explorer.exe").arg(&clean).spawn().is_ok() {
+            return Ok(());
         }
+        open::that(&clean).map_err(|e| format!("Could not open folder: {e}"))
     }
     #[cfg(not(windows))]
     {
-        if let Some(parent) = path.parent() {
-            let _ = open::that(parent);
-        }
+        open::that(&clean).map_err(|e| format!("Could not open folder: {e}"))
     }
+}
+
+pub fn try_reveal_file_in_explorer(path: &Path) -> Result<(), String> {
+    let clean = clean_windows_path(path);
+    #[cfg(windows)]
+    {
+        if clean.exists() {
+            let safe = clean.to_string_lossy().replace('"', "");
+            let arg = format!("/select,\"{safe}\"");
+            if Command::new("explorer.exe").raw_arg(arg).spawn().is_ok() {
+                return Ok(());
+            }
+            if let Some(parent) = clean.parent() {
+                return try_open_folder_in_explorer(parent);
+            }
+            return Err("Could not launch Explorer".to_string());
+        } else if let Some(parent) = clean.parent() {
+            if parent.exists() {
+                return try_open_folder_in_explorer(parent);
+            }
+        }
+        Err(format!("File not found: {}", clean.display()))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(parent) = clean.parent() {
+            return open::that(parent).map_err(|e| format!("Could not open folder: {e}"));
+        }
+        Err("Folder not found".to_string())
+    }
+}
+
+pub fn open_folder_in_explorer(path: &Path) {
+    let _ = try_open_folder_in_explorer(path);
+}
+
+#[allow(dead_code)]
+pub fn reveal_file_in_explorer(path: &Path) {
+    let _ = try_reveal_file_in_explorer(path);
 }
 
 pub fn disk_space(path: &Path) -> Option<(u64, u64)> {

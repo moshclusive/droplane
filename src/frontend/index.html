@@ -156,15 +156,6 @@
                   <small>Keep structure</small>
                 </span>
               </button>
-              <button type="button" class="deck-action" id="btn-hero-paste">
-                <span class="deck-act-ico indigo">
-                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
-                </span>
-                <span class="deck-act-meta">
-                  <strong>Paste</strong>
-                  <small>Clipboard / Ctrl+V</small>
-                </span>
-              </button>
             </div>
           </div>
 
@@ -774,18 +765,32 @@
 
   <!-- Phone Storage Explorer Modal (Host PC when Android APK connected) -->
   <div class="modal-backdrop" id="phone-files-modal" hidden>
-    <div class="modal-box" style="max-width:620px;max-height:82vh;display:flex;flex-direction:column;">
-      <div class="modal-head">
-        <div>
-          <h3 id="pf-title">Phone Storage</h3>
-          <p class="card-meta mono-inline" id="pf-path">/</p>
+    <div class="modal-box pf-modal-box">
+      <div class="modal-head pf-modal-head">
+        <div style="min-width:0;flex:1;">
+          <h3 id="pf-title" style="margin:0;font-size:15px;">Phone Storage</h3>
+          <div id="pf-breadcrumbs" class="pf-breadcrumbs">
+            <span class="card-meta mono-inline" id="pf-path">/</span>
+          </div>
         </div>
-        <div style="display:flex;gap:6px;align-items:center;">
-          <button type="button" class="btn-pill btn-soft btn-xs" id="btn-pf-up" hidden>Back</button>
-          <button type="button" class="icon-btn" id="btn-close-pf">✕</button>
+        <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+          <button type="button" class="btn-pill btn-soft btn-xs" id="btn-pf-up" hidden>↑ Up</button>
+          <button type="button" class="icon-btn" id="btn-close-pf" title="Close">✕</button>
         </div>
       </div>
-      <div id="pf-list" class="transfer-list" style="overflow-y:auto;margin-top:8px;"></div>
+      <div class="pf-toolbar">
+        <input type="search" id="pf-search" class="pf-search-input" placeholder="Filter files &amp; folders..." autocomplete="off" />
+        <span id="pf-count" class="pf-count"></span>
+      </div>
+      <div id="pf-select-bar" class="pf-select-bar" hidden>
+        <span id="pf-sel-count" class="pf-sel-count">0 selected</span>
+        <div class="pf-sel-actions">
+          <button type="button" class="gx-btn" id="pf-btn-sel-all">Select All</button>
+          <button type="button" class="gx-btn gx-open" id="pf-btn-copy-sel">Copy Selected</button>
+          <button type="button" class="gx-btn" id="pf-btn-cancel-sel">Cancel</button>
+        </div>
+      </div>
+      <div id="pf-list" class="pf-list"></div>
     </div>
   </div>
 
@@ -916,8 +921,27 @@
     <button type="button" class="chat-ctx-item" id="sel-ctx-copy">Copy selected text</button>
   </div>
 
+  <!-- Persistent Global Bottom Transfer Bar -->
+  <div class="global-xfer-bar" id="global-transfer-bar" hidden>
+    <div class="gx-icon" id="gx-dir-icon" title="Transfer">↓</div>
+    <div class="gx-main">
+      <div class="gx-top">
+        <span class="gx-name" id="gx-name">Preparing...</span>
+        <span class="gx-meta" id="gx-meta">0 B / 0 B</span>
+        <span class="gx-speed" id="gx-speed">0 B/s</span>
+        <span class="gx-pct" id="gx-pct">0%</span>
+      </div>
+      <div class="gx-track"><div class="gx-fill" id="gx-fill" style="width:0%"></div></div>
+    </div>
+    <div class="gx-actions">
+      <button type="button" class="gx-btn gx-cancel" id="gx-btn-cancel">Cancel</button>
+      <button type="button" class="gx-btn gx-open" id="gx-btn-open-folder" hidden>Open Folder</button>
+      <button type="button" class="gx-dismiss" id="gx-btn-dismiss" title="Dismiss" hidden>×</button>
+    </div>
+  </div>
+
   <div class="toast" id="toast" hidden></div>
 
-  <script src="/app.js?v=21"></script>
+  <script src="/app.js?v=22"></script>
 </body>
 </html>

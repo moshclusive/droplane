@@ -22,7 +22,8 @@ public class DropLaneBootReceiver extends BroadcastReceiver {
         try {
             SharedPreferences sp = context.getSharedPreferences("droplane", Context.MODE_PRIVATE);
             String pcUrl = sp.getString("pc_url", "");
-            if (pcUrl == null || pcUrl.trim().isEmpty()) {
+            boolean keepBg = sp.getBoolean("keep_bg_active", false);
+            if (!keepBg || pcUrl == null || pcUrl.trim().isEmpty()) {
                 return;
             }
             Intent svc = new Intent(context, DropLaneService.class);

@@ -1744,6 +1744,8 @@
           info.clipboard = msg.data.items || [];
           renderClipboard();
           renderNav();
+        } else if (msg.event === "phone_pull_progress" && isHostMode) {
+          updatePhonePullProgressUi(msg.data);
         } else if (msg.event === "phone_notifs_updated" && info) {
           info.phone_notifications = msg.data.notifications || [];
           if (isHostMode) {
@@ -2599,45 +2601,66 @@
     await api("/api/offers", { method: "DELETE" }).catch(() => {});
   });
 
-  document.getElementById("btn-session-open")?.addEventListener("click", () => {
-    if (!lastReceivedPath) return;
-    api("/api/open-file", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: lastReceivedPath, reveal: false }),
-    }).catch(() => {});
-  });
-  document.getElementById("btn-session-folder")?.addEventListener("click", () => {
-    if (lastReceivedPath) {
-      api("/api/open-file", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: lastReceivedPath, reveal: true }),
-      }).catch(() => {});
-    } else {
-      api("/api/open-save-dir", { method: "POST" }).catch(() => {});
+  document.getElementById("btn-session-open")?.addEventListener("click", async () => {
+    if (!lastReceivedPath) {
+      showToast("No received file path available");
+      return;
     }
-  });
-  document.getElementById("btn-recv-modal-open")?.addEventListener("click", () => {
-    document.getElementById("recv-done-modal").hidden = true;
-    if (lastReceivedPath) {
-      api("/api/open-file", {
+    try {
+      await api("/api/open-file", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: lastReceivedPath, reveal: false }),
-      }).catch(() => {});
+      });
+    } catch (err) {
+      showToast(err?.message || "Could not open file");
     }
   });
-  document.getElementById("btn-recv-modal-folder")?.addEventListener("click", () => {
+  document.getElementById("btn-session-folder")?.addEventListener("click", async () => {
+    try {
+      if (lastReceivedPath) {
+        await api("/api/open-file", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: lastReceivedPath, reveal: true }),
+        });
+      } else {
+        await api("/api/open-save-dir", { method: "POST" });
+      }
+    } catch (err) {
+      showToast(err?.message || "Could not open folder");
+    }
+  });
+  document.getElementById("btn-recv-modal-open")?.addEventListener("click", async () => {
     document.getElementById("recv-done-modal").hidden = true;
-    if (lastReceivedPath) {
-      api("/api/open-file", {
+    if (!lastReceivedPath) {
+      showToast("No received file path available");
+      return;
+    }
+    try {
+      await api("/api/open-file", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: lastReceivedPath, reveal: true }),
-      }).catch(() => {});
-    } else {
-      api("/api/open-save-dir", { method: "POST" }).catch(() => {});
+        body: JSON.stringify({ path: lastReceivedPath, reveal: false }),
+      });
+    } catch (err) {
+      showToast(err?.message || "Could not open file");
+    }
+  });
+  document.getElementById("btn-recv-modal-folder")?.addEventListener("click", async () => {
+    document.getElementById("recv-done-modal").hidden = true;
+    try {
+      if (lastReceivedPath) {
+        await api("/api/open-file", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: lastReceivedPath, reveal: true }),
+        });
+      } else {
+        await api("/api/open-save-dir", { method: "POST" });
+      }
+    } catch (err) {
+      showToast(err?.message || "Could not open folder");
     }
   });
   document.getElementById("btn-recv-modal-close")?.addEventListener("click", () => {
@@ -3042,83 +3065,537 @@
     } catch {}
   });
 
+  const activePhonePullButtons = new Map();
+  let currentGlobalXfer = null;
+  let pfAllItems = [];
+  let pfSelectMode = false;
+  const pfSelectedPaths = new Set();
+  let pfBatchCancelled = false;
+
+  async function cancelActiveTransfer(jobId, transferId) {
+    pfBatchCancelled = true;
+    try {
+      await api("/api/phone/pull/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          job_id: jobId || "",
+          transfer_id: transferId || "",
+        }),
+      });
+    } catch {}
+  }
+
+  function updatePfSelectBar() {
+    const bar = document.getElementById("pf-select-bar");
+    const countEl = document.getElementById("pf-sel-count");
+    const copyBtn = document.getElementById("pf-btn-copy-sel");
+    const selAllBtn = document.getElementById("pf-btn-sel-all");
+    if (!bar) return;
+    bar.hidden = !pfSelectMode;
+    const n = pfSelectedPaths.size;
+    if (countEl) countEl.textContent = `${n} selected`;
+    if (copyBtn) {
+      copyBtn.disabled = n === 0;
+      copyBtn.textContent = n > 1 ? `Copy ${n} Files` : "Copy Selected";
+    }
+    const visibleFiles = getFilteredPfItems().filter((it) => !it.is_dir);
+    if (selAllBtn) {
+      const allSelected = visibleFiles.length > 0 && visibleFiles.every((it) => pfSelectedPaths.has(it.rel_path));
+      selAllBtn.textContent = allSelected ? "Deselect All" : "Select All";
+    }
+  }
+
+  function exitPfSelectMode() {
+    pfSelectMode = false;
+    pfSelectedPaths.clear();
+    updatePfSelectBar();
+    if (pfDev) renderPfListItems(pfDev);
+  }
+
+  function getFilteredPfItems() {
+    const searchEl = document.getElementById("pf-search");
+    const q = (searchEl?.value || "").trim().toLowerCase();
+    return q ? pfAllItems.filter((it) => (it.name || "").toLowerCase().includes(q)) : pfAllItems;
+  }
+
+  document.getElementById("pf-btn-sel-all")?.addEventListener("click", () => {
+    const visibleFiles = getFilteredPfItems().filter((it) => !it.is_dir);
+    const allSelected = visibleFiles.length > 0 && visibleFiles.every((it) => pfSelectedPaths.has(it.rel_path));
+    if (allSelected) {
+      visibleFiles.forEach((it) => pfSelectedPaths.delete(it.rel_path));
+    } else {
+      visibleFiles.forEach((it) => pfSelectedPaths.add(it.rel_path));
+    }
+    updatePfSelectBar();
+    if (pfDev) renderPfListItems(pfDev);
+  });
+
+  document.getElementById("pf-btn-cancel-sel")?.addEventListener("click", () => {
+    exitPfSelectMode();
+  });
+
+  document.getElementById("pf-btn-copy-sel")?.addEventListener("click", async () => {
+    if (!pfDev || pfSelectedPaths.size === 0) return;
+    const toCopy = pfAllItems.filter((it) => !it.is_dir && pfSelectedPaths.has(it.rel_path));
+    if (!toCopy.length) return;
+    let destDir = "";
+    try {
+      const pick = await api("/api/phone/pick-dest", { method: "POST" });
+      if (!pick || pick.cancelled || !pick.dir) {
+        showToast("Copy cancelled");
+        return;
+      }
+      destDir = pick.dir;
+    } catch (err) {
+      showToast(err?.message || "Could not open folder picker");
+      return;
+    }
+    pfBatchCancelled = false;
+    exitPfSelectMode();
+    let copied = 0;
+    for (let i = 0; i < toCopy.length; i++) {
+      if (pfBatchCancelled) break;
+      const it = toCopy[i];
+      const jobId = `pf-${Date.now()}-${i}-${Math.random().toString(16).slice(2, 6)}`;
+      const label = toCopy.length > 1 ? `(${i + 1}/${toCopy.length}) ${it.name}` : it.name;
+      updatePhonePullProgressUi({
+        job_id: jobId,
+        name: label,
+        received: 0,
+        total: it.size || 0,
+        speed_bps: 0,
+        pct: 0,
+        status: "active",
+        direction: "receive",
+      });
+      try {
+        const p = await api("/api/phone/pull", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            dev: pfDev.id,
+            path: it.rel_path,
+            name: it.name,
+            dest_dir: destDir,
+            expected_size: it.size || 0,
+            job_id: jobId,
+          }),
+        });
+        if (p && p.cancelled) {
+          pfBatchCancelled = true;
+          showToast("Copy cancelled");
+          break;
+        }
+        if (p && p.ok) copied++;
+      } catch (err) {
+        showToast(`Failed: ${it.name} (${err.message})`);
+      }
+    }
+    if (!pfBatchCancelled && copied > 0) {
+      showToast(`Copied ${copied} file${copied === 1 ? "" : "s"} to PC`);
+    }
+  });
+
+  function updateGlobalTransferBar(d) {
+    const bar = document.getElementById("global-transfer-bar");
+    if (!bar || !d) return;
+    currentGlobalXfer = d;
+    const icon = document.getElementById("gx-dir-icon");
+    const nameEl = document.getElementById("gx-name");
+    const metaEl = document.getElementById("gx-meta");
+    const speedEl = document.getElementById("gx-speed");
+    const pctEl = document.getElementById("gx-pct");
+    const fillEl = document.getElementById("gx-fill");
+    const cancelBtn = document.getElementById("gx-btn-cancel");
+    const openBtn = document.getElementById("gx-btn-open-folder");
+    const dismissBtn = document.getElementById("gx-btn-dismiss");
+
+    const isSend = d.direction === "send";
+    const isActive = d.status === "active";
+    const isDone = d.status === "done";
+    const isCancelled = d.status === "cancelled";
+    const isErr = d.status === "error";
+    const pct = d.total > 0 ? Math.min(100, Math.round(((d.received || 0) / d.total) * 100)) : (isDone ? 100 : (d.pct || 0));
+
+    bar.hidden = false;
+    if (icon) {
+      icon.textContent = isDone ? "✓" : (isErr || isCancelled ? "!" : (isSend ? "↑" : "↓"));
+      icon.classList.toggle("done", isDone);
+      icon.classList.toggle("err", isErr || isCancelled);
+    }
+    if (nameEl) nameEl.textContent = d.name || (isSend ? "Sending..." : "Receiving...");
+    if (metaEl) {
+      metaEl.textContent = isCancelled
+        ? "Cancelled"
+        : isErr
+          ? (d.error || "Failed")
+          : `${fmtBytes(d.received || 0)} / ${fmtBytes(d.total || d.received || 0)}`;
+    }
+    if (speedEl) {
+      speedEl.textContent = isActive && d.speed_bps > 0 ? fmtSpeed(d.speed_bps) : (isDone && d.speed_bps > 0 ? fmtSpeed(d.speed_bps) : "");
+    }
+    if (pctEl) {
+      pctEl.textContent = isCancelled ? "Cancelled" : (isErr ? "Error" : `${pct}%`);
+    }
+    if (fillEl) {
+      fillEl.style.width = `${isDone ? 100 : (isCancelled ? 0 : pct)}%`;
+      fillEl.classList.toggle("done", isDone);
+      fillEl.classList.toggle("err", isErr || isCancelled);
+    }
+    if (cancelBtn) {
+      cancelBtn.hidden = !isActive;
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = "Cancel";
+    }
+    if (openBtn) openBtn.hidden = !(isDone && (d.saved_path || !isSend));
+    if (dismissBtn) dismissBtn.hidden = isActive;
+  }
+
+  document.getElementById("gx-btn-cancel")?.addEventListener("click", async (e) => {
+    if (!currentGlobalXfer) return;
+    e.currentTarget.disabled = true;
+    e.currentTarget.textContent = "Stopping...";
+    await cancelActiveTransfer(currentGlobalXfer.job_id, currentGlobalXfer.transfer_id);
+  });
+  document.getElementById("gx-btn-dismiss")?.addEventListener("click", () => {
+    const bar = document.getElementById("global-transfer-bar");
+    if (bar) bar.hidden = true;
+    currentGlobalXfer = null;
+  });
+  document.getElementById("gx-btn-open-folder")?.addEventListener("click", async () => {
+    const targetPath = currentGlobalXfer?.saved_path || lastReceivedPath;
+    try {
+      if (targetPath) {
+        await api("/api/open-file", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: targetPath, reveal: true }),
+        });
+      } else {
+        await api("/api/open-save-dir", { method: "POST" });
+      }
+    } catch (err) {
+      showToast(err?.message || "Could not open folder");
+    }
+  });
+
+  function ensurePhonePullProgressBox() {
+    let box = document.getElementById("pf-pull-progress");
+    if (box) return box;
+    const list = document.getElementById("pf-list");
+    if (!list || !list.parentNode) return null;
+    box = document.createElement("div");
+    box.id = "pf-pull-progress";
+    box.hidden = true;
+    box.style.cssText = "margin-bottom:8px;padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--bg-soft, rgba(127,127,127,0.08));";
+    box.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;">
+        <span id="pf-prog-name" style="font-weight:600;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;"></span>
+        <span id="pf-prog-pct" style="font-weight:700;font-size:11.5px;color:var(--accent);white-space:nowrap;">0%</span>
+        <button type="button" id="pf-prog-cancel" class="gx-btn gx-cancel" style="height:22px;padding:0 8px;font-size:11px;">Cancel</button>
+      </div>
+      <div class="progress-track" style="height:5px;margin-bottom:4px;">
+        <div id="pf-prog-bar" class="progress-fill" style="width:0%"></div>
+      </div>
+      <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted);">
+        <span id="pf-prog-size">0 B / 0 B</span>
+        <span id="pf-prog-speed">0 B/s</span>
+      </div>
+    `;
+    list.parentNode.insertBefore(box, list);
+    box.querySelector("#pf-prog-cancel")?.addEventListener("click", async (e) => {
+      const jid = box.dataset.jobId || currentGlobalXfer?.job_id || "";
+      const tid = box.dataset.transferId || currentGlobalXfer?.transfer_id || "";
+      e.currentTarget.disabled = true;
+      e.currentTarget.textContent = "Stopping...";
+      await cancelActiveTransfer(jid, tid);
+    });
+    return box;
+  }
+
+  function updatePhonePullProgressUi(d) {
+    if (!d) return;
+    updateGlobalTransferBar(d);
+    if (d.direction === "send") return;
+    const box = ensurePhonePullProgressBox();
+    const jobBtn = d.job_id ? activePhonePullButtons.get(d.job_id) : null;
+    const pct = d.total > 0 ? Math.min(100, Math.round(((d.received || 0) / d.total) * 100)) : (d.pct || 0);
+    const speedStr = d.speed_bps > 0 ? fmtSpeed(d.speed_bps) : "Starting...";
+    if (box) {
+      box.hidden = false;
+      box.dataset.jobId = d.job_id || "";
+      box.dataset.transferId = d.transfer_id || "";
+      const nameEl = document.getElementById("pf-prog-name");
+      const pctEl = document.getElementById("pf-prog-pct");
+      const barEl = document.getElementById("pf-prog-bar");
+      const sizeEl = document.getElementById("pf-prog-size");
+      const speedEl = document.getElementById("pf-prog-speed");
+      const cancelBtn = document.getElementById("pf-prog-cancel");
+      if (nameEl) nameEl.textContent = d.name || "Copying file...";
+      if (pctEl) pctEl.textContent = d.status === "cancelled" ? "Cancelled" : (d.status === "error" ? "Failed" : (d.status === "done" ? "100%" : `${pct}%`));
+      if (barEl) {
+        barEl.style.width = `${d.status === "done" ? 100 : (d.status === "cancelled" ? 0 : pct)}%`;
+        barEl.classList.toggle("done", d.status === "done");
+      }
+      if (sizeEl) {
+        sizeEl.textContent = d.status === "cancelled"
+          ? "Stopped & partial file deleted"
+          : d.status === "error"
+            ? (d.error || "Transfer failed")
+            : `${fmtBytes(d.received || 0)} / ${fmtBytes(d.total || d.received || 0)}`;
+      }
+      if (speedEl) {
+        speedEl.textContent = d.status === "done" ? `Done • ${speedStr}` : (d.status === "active" ? speedStr : "");
+      }
+      if (cancelBtn) {
+        cancelBtn.hidden = d.status !== "active";
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = "Cancel";
+      }
+    }
+    if (jobBtn) {
+      if (d.status === "active") {
+        jobBtn.textContent = d.total > 0 ? `${pct}% • ${speedStr}` : speedStr;
+      } else if (d.status === "done") {
+        jobBtn.textContent = "Copied";
+      } else {
+        jobBtn.textContent = "Copy";
+      }
+    }
+    if (d.status === "done" || d.status === "error" || d.status === "cancelled") {
+      setTimeout(() => {
+        if (box && box.dataset.jobId === (d.job_id || "")) box.hidden = true;
+      }, 2200);
+    }
+  }
+
+  function renderPfBreadcrumbs(dev, dir) {
+    const bc = document.getElementById("pf-breadcrumbs");
+    if (!bc) return;
+    bc.innerHTML = "";
+    const addCrumb = (label, targetPath, isLast) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "pf-crumb" + (isLast ? " active" : "");
+      btn.textContent = label;
+      btn.addEventListener("click", () => {
+        if (!isLast) openPhoneExplorer(dev, targetPath);
+      });
+      bc.appendChild(btn);
+    };
+    const parts = (dir || "").split("/").filter(Boolean);
+    addCrumb("Internal Storage", "", parts.length === 0);
+    let acc = "";
+    parts.forEach((seg, idx) => {
+      const sep = document.createElement("span");
+      sep.className = "pf-crumb-sep";
+      sep.textContent = "›";
+      bc.appendChild(sep);
+      acc = acc ? `${acc}/${seg}` : seg;
+      addCrumb(seg, acc, idx === parts.length - 1);
+    });
+  }
+
+  function renderPfListItems(dev) {
+    const list = document.getElementById("pf-list");
+    const countEl = document.getElementById("pf-count");
+    const filtered = getFilteredPfItems();
+    if (countEl) countEl.textContent = `${filtered.length} item${filtered.length === 1 ? "" : "s"}`;
+    if (!filtered.length) {
+      list.innerHTML = `<div class="card-meta" style="text-align:center;padding:24px;">${pfAllItems.length ? "No matching items" : "Empty folder"}</div>`;
+      return;
+    }
+    list.innerHTML = "";
+    for (const it of filtered) {
+      const isSelected = !it.is_dir && pfSelectedPaths.has(it.rel_path);
+      const row = document.createElement("div");
+      row.className = "pf-row" + (isSelected ? " selected" : "");
+      const ext = extOf(it.name, !!it.is_dir);
+      const main = document.createElement("div");
+      main.className = "pf-row-main";
+
+      if (pfSelectMode && !it.is_dir) {
+        const chk = document.createElement("span");
+        chk.className = "pf-check";
+        chk.textContent = isSelected ? "✓" : "";
+        main.appendChild(chk);
+      }
+
+      const ico = document.createElement("div");
+      ico.className = "pf-ico";
+      if (!it.is_dir && IMAGE_EXTS.has(ext)) {
+        const img = document.createElement("img");
+        img.src = withToken(`/api/phone/thumb?dev=${encodeURIComponent(dev.id)}&path=${encodeURIComponent(it.rel_path)}`);
+        img.loading = "lazy";
+        img.alt = "";
+        ico.appendChild(img);
+      } else {
+        ico.innerHTML = fileTypeSvg(ext, !!it.is_dir);
+      }
+      const nameEl = document.createElement("span");
+      nameEl.className = "pf-name";
+      nameEl.textContent = it.name;
+      nameEl.title = it.name;
+      const sizeEl = document.createElement("span");
+      sizeEl.className = "pf-size";
+      sizeEl.textContent = it.is_dir ? "Folder" : fmtBytes(it.size || 0);
+
+      main.appendChild(ico);
+      main.appendChild(nameEl);
+      main.appendChild(sizeEl);
+
+      // Long-press (450ms) or right-click enters multi-select mode for files
+      let lpTimer = null;
+      let lpFired = false;
+      const enterSelect = () => {
+        if (it.is_dir) return;
+        pfSelectMode = true;
+        pfSelectedPaths.add(it.rel_path);
+        updatePfSelectBar();
+        renderPfListItems(dev);
+      };
+      if (!it.is_dir) {
+        row.addEventListener("pointerdown", (ev) => {
+          if (ev.button !== 0 && ev.pointerType === "mouse") return;
+          lpFired = false;
+          lpTimer = setTimeout(() => {
+            lpFired = true;
+            enterSelect();
+          }, 450);
+        });
+        const clearLp = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } };
+        row.addEventListener("pointerup", clearLp);
+        row.addEventListener("pointerleave", clearLp);
+        row.addEventListener("pointercancel", clearLp);
+        row.addEventListener("contextmenu", (ev) => {
+          ev.preventDefault();
+          clearLp();
+          enterSelect();
+        });
+      }
+
+      main.addEventListener("click", () => {
+        if (lpFired) { lpFired = false; return; }
+        if (pfSelectMode && !it.is_dir) {
+          if (pfSelectedPaths.has(it.rel_path)) pfSelectedPaths.delete(it.rel_path);
+          else pfSelectedPaths.add(it.rel_path);
+          if (pfSelectedPaths.size === 0) pfSelectMode = false;
+          updatePfSelectBar();
+          renderPfListItems(dev);
+          return;
+        }
+        if (it.is_dir) {
+          openPhoneExplorer(dev, it.rel_path);
+          return;
+        }
+        const fileUrl = withToken(`/api/phone/file?dev=${encodeURIComponent(dev.id)}&path=${encodeURIComponent(it.rel_path)}&preview=1`);
+        openPreviewModal(it.name, ext, fileUrl);
+      });
+
+      const act = document.createElement("button");
+      act.type = "button";
+      act.className = (it.is_dir ? "btn-pill btn-soft" : "btn-pill btn-primary") + " pf-act-btn";
+      act.textContent = it.is_dir ? "Open" : "Copy";
+      if (pfSelectMode && !it.is_dir) act.hidden = true;
+      act.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        if (it.is_dir) {
+          openPhoneExplorer(dev, it.rel_path);
+          return;
+        }
+        act.disabled = true;
+        act.textContent = "Folder...";
+        let destDir = "";
+        try {
+          const pick = await api("/api/phone/pick-dest", { method: "POST" });
+          if (!pick || pick.cancelled || !pick.dir) {
+            act.disabled = false;
+            act.textContent = "Copy";
+            showToast("Copy cancelled");
+            return;
+          }
+          destDir = pick.dir;
+        } catch (err) {
+          act.disabled = false;
+          act.textContent = "Copy";
+          showToast(err?.message || "Could not open folder picker");
+          return;
+        }
+        pfBatchCancelled = false;
+        const jobId = `pf-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+        activePhonePullButtons.set(jobId, act);
+        act.textContent = "Starting...";
+        updatePhonePullProgressUi({
+          job_id: jobId,
+          name: it.name,
+          received: 0,
+          total: it.size || 0,
+          speed_bps: 0,
+          pct: 0,
+          status: "active",
+          direction: "receive",
+        });
+        try {
+          const p = await api("/api/phone/pull", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              dev: dev.id,
+              path: it.rel_path,
+              name: it.name,
+              dest_dir: destDir,
+              expected_size: it.size || 0,
+              job_id: jobId,
+            }),
+          });
+          if (p && p.cancelled) {
+            showToast("Copy cancelled");
+          } else if (p && p.ok) {
+            showToast(`Copied to PC (${fmtSpeed(p.speed_bps || 0)})`);
+          }
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          activePhonePullButtons.delete(jobId);
+          act.disabled = false;
+          act.textContent = "Copy";
+        }
+      });
+      row.appendChild(main);
+      row.appendChild(act);
+      list.appendChild(row);
+    }
+  }
+
+  document.getElementById("pf-search")?.addEventListener("input", () => {
+    if (pfDev) renderPfListItems(pfDev);
+  });
+
   async function openPhoneExplorer(dev, dir = "") {
     pfDev = dev;
     pfDir = dir;
+    pfSelectMode = false;
+    pfSelectedPaths.clear();
+    updatePfSelectBar();
     const modal = document.getElementById("phone-files-modal");
     const list = document.getElementById("pf-list");
+    const searchEl = document.getElementById("pf-search");
+    if (searchEl) searchEl.value = "";
+    ensurePhonePullProgressBox();
     document.getElementById("pf-title").textContent = `${dev.name} • Storage`;
-    document.getElementById("pf-path").textContent = dir ? `/${dir}` : "/Internal Storage";
+    renderPfBreadcrumbs(dev, dir);
     document.getElementById("btn-pf-up").hidden = !dir;
-    list.innerHTML = `<div class="card card-meta" style="text-align:center;">Loading...</div>`;
+    list.innerHTML = `<div class="card-meta" style="text-align:center;padding:24px;">Loading...</div>`;
     modal.hidden = false;
     try {
       const res = await api(`/api/phone/files?dev=${encodeURIComponent(dev.id)}&path=${encodeURIComponent(dir)}`);
       const items = res.items || [];
-      if (!items.length) {
-        list.innerHTML = `<div class="card card-meta" style="text-align:center;">Empty folder</div>`;
-        return;
-      }
-      list.innerHTML = "";
-      for (const it of items) {
-        const row = document.createElement("div");
-        row.className = "transfer-row";
-        row.style.flexDirection = "row";
-        row.style.alignItems = "center";
-        row.style.justifyContent = "space-between";
-        const ext = extOf(it.name, !!it.is_dir);
-        const left = document.createElement("div");
-        left.className = "transfer-left";
-        left.style.cursor = "pointer";
-        const thumbUrl = (!it.is_dir && IMAGE_EXTS.has(ext))
-          ? withToken(`/api/phone/thumb?dev=${encodeURIComponent(dev.id)}&path=${encodeURIComponent(it.rel_path)}`)
-          : null;
-        left.appendChild(renderPreviewBox(thumbUrl, ext, !!it.is_dir));
-        const infoDiv = document.createElement("div");
-        infoDiv.style.minWidth = "0";
-        infoDiv.innerHTML = `<div class="transfer-name"></div><div class="card-meta">${it.is_dir ? "Folder" : fmtBytes(it.size || 0)}</div>`;
-        infoDiv.querySelector(".transfer-name").textContent = it.name;
-        left.appendChild(infoDiv);
-        left.addEventListener("click", () => {
-          if (it.is_dir) {
-            openPhoneExplorer(dev, it.rel_path);
-            return;
-          }
-          const fileUrl = withToken(`/api/phone/file?dev=${encodeURIComponent(dev.id)}&path=${encodeURIComponent(it.rel_path)}&preview=1`);
-          openPreviewModal(it.name, ext, fileUrl);
-        });
-
-        const act = document.createElement("button");
-        act.type = "button";
-        act.className = it.is_dir ? "btn-pill btn-soft btn-xs" : "btn-pill btn-primary btn-xs";
-        act.textContent = it.is_dir ? "Open" : "Copy to PC";
-        act.addEventListener("click", async () => {
-          if (it.is_dir) {
-            openPhoneExplorer(dev, it.rel_path);
-            return;
-          }
-          act.disabled = true;
-          act.textContent = "Copying...";
-          try {
-            const p = await api("/api/phone/pull", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ dev: dev.id, path: it.rel_path, name: it.name }),
-            });
-            showToast(`Copied to PC (${fmtSpeed(p.speed_bps || 0)})`);
-          } catch (err) {
-            showToast(err.message);
-          } finally {
-            act.disabled = false;
-            act.textContent = "Copy to PC";
-          }
-        });
-        row.appendChild(left);
-        row.appendChild(act);
-        list.appendChild(row);
-      }
+      items.sort((a, b) => (!!b.is_dir - !!a.is_dir) || (a.name || "").localeCompare(b.name || ""));
+      pfAllItems = items;
+      renderPfListItems(dev);
     } catch (err) {
-      list.innerHTML = `<div class="card err-text" style="text-align:center;">${err.message}</div>`;
+      list.innerHTML = `<div class="err-text" style="text-align:center;padding:24px;">${err.message}</div>`;
     }
   }
 

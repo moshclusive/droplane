@@ -70,10 +70,17 @@ public class DropLaneNotifService extends NotificationListenerService {
             } catch (Exception ignored) {}
         }
         if (TextUtils.isEmpty(textCs)) textCs = extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT);
+        if (TextUtils.isEmpty(textCs)) textCs = extras.getCharSequence(Notification.EXTRA_SUB_TEXT);
+        if (TextUtils.isEmpty(textCs)) textCs = notif.tickerText;
 
         String title = titleCs != null ? titleCs.toString().trim() : "";
         String text = textCs != null ? textCs.toString().trim() : "";
         if (title.isEmpty() && text.isEmpty()) return;
+        // Skip Android 15+ redacted sensitive placeholder (real OTP SMS is synced directly via READ_SMS)
+        String redactedCheck = text.toLowerCase(java.util.Locale.ROOT);
+        if (redactedCheck.contains("sensitive notification content hidden")) {
+            return;
+        }
 
         String appLabel = pkg;
         try {
