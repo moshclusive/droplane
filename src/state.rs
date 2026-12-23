@@ -169,7 +169,7 @@ impl Default for AppConfig {
             skip_duplicates: true,
             sound_enabled: false,
             minimize_to_tray: true,
-            show_tray_icon: false,
+            show_tray_icon: true,
             receive_paused: false,
             auto_sort_files: true,
             auto_unzip: true,
@@ -404,7 +404,7 @@ pub fn load_config() -> (AppConfig, PathBuf) {
                 cfg.auto_sort_files = true;
                 cfg.auto_unzip = true;
                 cfg.allow_remote_power = true;
-                cfg.show_tray_icon = false;
+                cfg.show_tray_icon = true;
                 cfg.minimize_to_tray = true;
                 cfg.sound_enabled = false;
                 if cfg.sendto_mode.is_empty() {

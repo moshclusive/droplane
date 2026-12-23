@@ -253,6 +253,41 @@ pub fn clean_windows_path(path: &Path) -> PathBuf {
     PathBuf::from(stripped)
 }
 
+#[cfg(windows)]
+fn shell_execute_open(path: &Path) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    const SW_SHOWNORMAL: i32 = 1;
+    let op: Vec<u16> = OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
+    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            0,
+            op.as_ptr(),
+            wide_path.as_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW failed (code {rc})"))
+    }
+}
+
 pub fn try_open_file_default(path: &Path) -> Result<(), String> {
     let clean = clean_windows_path(path);
     if !clean.exists() {
@@ -260,12 +295,10 @@ pub fn try_open_file_default(path: &Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        if open::that(&clean).is_ok() {
+        if shell_execute_open(&clean).is_ok() {
             return Ok(());
         }
-        // Fallback via ShellExecuteW / explorer for stubborn file associations or Unicode paths
-        let arg = clean.to_string_lossy().to_string();
-        if Command::new("explorer.exe").arg(&arg).spawn().is_ok() {
+        if open::that(&clean).is_ok() {
             return Ok(());
         }
         return Err(format!("Could not open file: {}", clean.display()));
@@ -283,6 +316,9 @@ pub fn try_open_folder_in_explorer(path: &Path) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
+        if shell_execute_open(&clean).is_ok() {
+            return Ok(());
+        }
         if Command::new("explorer.exe").arg(&clean).spawn().is_ok() {
             return Ok(());
         }
@@ -299,7 +335,10 @@ pub fn try_reveal_file_in_explorer(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         if clean.exists() {
-            let safe = clean.to_string_lossy().replace('"', "");
+            let safe = clean
+                .to_string_lossy()
+                .replace('/', "\\")
+                .replace('"', "");
             let arg = format!("/select,\"{safe}\"");
             if Command::new("explorer.exe").raw_arg(arg).spawn().is_ok() {
                 return Ok(());
@@ -499,39 +538,15 @@ pub fn apply_subfolder_pref(base_or_picked: &Path, use_subfolder: bool) -> PathB
 
 pub fn smart_dest_dir_with_rules(
     default_base: &Path,
-    filename: &str,
-    smart_sort: bool,
+    _filename: &str,
+    _smart_sort: bool,
     auto_photo: bool,
-    rules: &[crate::state::FolderRule],
+    _rules: &[crate::state::FolderRule],
 ) -> PathBuf {
     if auto_photo {
         return default_base.join("Camera Photos");
     }
-    if smart_sort {
-        let ext = Path::new(filename)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .trim_start_matches('.')
-            .to_ascii_lowercase();
-        if !ext.is_empty() {
-            if let Some(rule) = rules.iter().find(|r| {
-                r.ext.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext)
-                    && !r.folder.trim().is_empty()
-            }) {
-                let safe_folder = rule
-                    .folder
-                    .trim()
-                    .replace(['/', '\\', ':'], "_")
-                    .trim_matches('.')
-                    .to_string();
-                if !safe_folder.is_empty() {
-                    return default_base.join(safe_folder);
-                }
-            }
-        }
-    }
-    smart_dest_dir_ext(default_base, filename, smart_sort, auto_photo)
+    default_base.to_path_buf()
 }
 
 pub fn smart_dest_dir_ext(default_base: &Path, filename: &str, smart_sort: bool, auto_photo: bool) -> PathBuf {
@@ -897,7 +912,72 @@ pub fn set_keep_awake(on: bool) {
     }
 }
 
+static WINDOW_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_window_active(active: bool) {
+    WINDOW_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_window_active() -> bool {
+    WINDOW_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+pub fn write_pc_clipboard_text(text: &str) -> bool {
+    use std::ffi::c_void;
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    extern "system" {
+        fn OpenClipboard(hwnd_new_owner: isize) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn CloseClipboard() -> i32;
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
+        fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+        fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
+    }
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return false;
+        }
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            return false;
+        }
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        GlobalUnlock(hmem);
+        let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+        if !ok {
+            GlobalFree(hmem);
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+#[cfg(not(windows))]
+pub fn write_pc_clipboard_text(_text: &str) -> bool {
+    false
+}
+
 pub fn show_windows_toast(title: &str, body: &str) {
+    if is_window_active() {
+        return;
+    }
     #[cfg(windows)]
     {
         let esc = |s: &str| {

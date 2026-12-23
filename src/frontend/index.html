@@ -222,7 +222,7 @@
           <div class="recv-pill-row">
             <span class="badge-chip" id="recv-ip-pill">LAN</span>
             <span class="badge-chip" id="recv-state-pill">Ready to receive</span>
-            <span class="badge-chip" id="recv-battery-pill" hidden>🔋 -%</span>
+            <span class="badge-chip" id="recv-battery-pill" hidden></span>
           </div>
           <p class="card-meta mono-inline" id="recv-save-path" style="margin-top:6px;"></p>
         </div>
@@ -230,7 +230,6 @@
         <div class="recv-center-actions">
           <button type="button" class="btn-pill btn-soft" id="btn-open-save-dir">Open Folder</button>
           <button type="button" class="btn-pill btn-soft" id="btn-recv-pause">⏸ Pause Receiving</button>
-          <button type="button" class="btn-pill btn-primary" id="btn-recv-qr">Connect</button>
         </div>
       </section>
 
@@ -532,7 +531,7 @@
             </div>
             <label class="setting-row clickable" title="Creates a folder named 'DropLane' inside your chosen folder so incoming files don't mix with your other downloads.">
               <div>
-                <div class="setting-name">Save in "DropLane" Folder <span class="info-tip-badge" title="Example: If you pick Downloads, files are saved inside Downloads\DropLane so they stay neat and easy to find.">?</span></div>
+                <div class="setting-name">Save in "DropLane" Folder <span class="info-tip-badge" title="Example: If you pick Downloads, files are saved inside Downloads\DropLane so they stay neat and easy to find.">i</span></div>
                 <div class="setting-desc">Keep received files organized inside a dedicated DropLane subfolder</div>
               </div>
               <input type="checkbox" id="set-use-subfolder" />
@@ -544,6 +543,13 @@
               </div>
               <input type="checkbox" id="set-autostart" />
             </label>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Appearance</div>
+                <div class="setting-desc">Quickly switch between Light and Dark theme</div>
+              </div>
+              <button type="button" class="btn-pill btn-soft btn-xs" id="btn-quick-theme" aria-label="Toggle Light or Dark theme">Dark Mode</button>
+            </div>
           </div>
 
           <div class="card settings-card" id="set-sec-transfers">
@@ -564,24 +570,6 @@
               <div class="setting-name">Auto-Extract ZIP</div>
               <input type="checkbox" id="set-auto-unzip" />
             </label>
-            <div class="setting-row" style="flex-direction:column;align-items:stretch;gap:10px;">
-              <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-                <div>
-                  <div class="setting-name">File Type Sorting Rules</div>
-                  <div class="setting-desc">Route incoming files into tidy folders based on file extension</div>
-                </div>
-                <div class="preset-chips-row">
-                  <button type="button" class="btn-pill btn-soft btn-xs" id="btn-rules-preset">Apply Smart Presets</button>
-                </div>
-              </div>
-              <div id="folder-rules-list" class="rules-list"></div>
-              <div class="rule-builder-row">
-                <input type="text" id="rule-ext-input" class="input-sm rule-ext-box" placeholder="pdf" />
-                <span class="rule-arrow">→</span>
-                <input type="text" id="rule-folder-input" class="input-sm" style="flex:1;min-width:130px;" placeholder="Folder name (e.g. Documents)" />
-                <button type="button" class="btn-pill btn-primary btn-xs" id="btn-add-rule">+ Add Rule</button>
-              </div>
-            </div>
             <div class="setting-row">
               <div>
                 <div class="setting-name">Auto-Delete Old Chat Media</div>
@@ -655,6 +643,17 @@
               </div>
               <input type="checkbox" id="set-remote-power" />
             </label>
+            <div class="setting-row">
+              <div>
+                <div class="setting-name">Phone Contacts CSV</div>
+                <div class="setting-desc">Export or restore phone contacts as UTF-8 CSV (id,name,phone,type,storage)</div>
+              </div>
+              <div class="setting-ctrl">
+                <button type="button" class="btn-pill btn-soft btn-xs" id="btn-contacts-export">Backup CSV</button>
+                <button type="button" class="btn-pill btn-soft btn-xs" id="btn-contacts-import">Import CSV</button>
+                <input type="file" id="contacts-import-file" accept=".csv,text/csv" hidden />
+              </div>
+            </div>
           </div>
 
           <div class="card settings-card" id="set-sec-network">
@@ -774,23 +773,41 @@
           </div>
         </div>
         <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
-          <button type="button" class="btn-pill btn-soft btn-xs" id="btn-pf-up" hidden>↑ Up</button>
+          <button type="button" class="btn-pill btn-soft btn-xs" id="btn-pf-up" hidden aria-label="Go back">← Back</button>
+          <button type="button" class="btn-pill btn-soft btn-xs" id="btn-pf-refresh" title="Refresh folder" aria-label="Refresh folder">↻ Refresh</button>
           <button type="button" class="icon-btn" id="btn-close-pf" title="Close">✕</button>
         </div>
       </div>
       <div class="pf-toolbar">
         <input type="search" id="pf-search" class="pf-search-input" placeholder="Filter files &amp; folders..." autocomplete="off" />
+        <select id="pf-sort" class="pf-sort-select" aria-label="Sort files">
+          <option value="name">Name</option>
+          <option value="newest">Newest</option>
+          <option value="largest">Largest</option>
+        </select>
+        <button type="button" class="btn-pill btn-soft btn-xs pf-view-toggle" id="pf-view-toggle" title="Switch to Grid view" aria-label="Toggle List or Grid view">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+        </button>
         <span id="pf-count" class="pf-count"></span>
       </div>
+      <div class="pf-quick-chips" id="pf-quick-chips">
+        <button type="button" class="pf-qchip" data-pf-path="">Internal Storage</button>
+        <button type="button" class="pf-qchip" data-pf-path="DCIM">DCIM</button>
+        <button type="button" class="pf-qchip" data-pf-path="Download">Download</button>
+        <button type="button" class="pf-qchip" data-pf-path="Pictures">Pictures</button>
+        <button type="button" class="pf-qchip" data-pf-path="Movies">Movies</button>
+        <button type="button" class="pf-qchip" data-pf-path="Telegram">Telegram</button>
+        <button type="button" class="pf-qchip" data-pf-path="WhatsApp Business" data-pf-fallback="Android/media/com.whatsapp.w4b/WhatsApp Business/Media">WhatsApp Business</button>
+      </div>
+      <div id="pf-list" class="pf-list"></div>
       <div id="pf-select-bar" class="pf-select-bar" hidden>
         <span id="pf-sel-count" class="pf-sel-count">0 selected</span>
         <div class="pf-sel-actions">
           <button type="button" class="gx-btn" id="pf-btn-sel-all">Select All</button>
-          <button type="button" class="gx-btn gx-open" id="pf-btn-copy-sel">Copy Selected</button>
-          <button type="button" class="gx-btn" id="pf-btn-cancel-sel">Cancel</button>
+          <button type="button" class="gx-btn gx-open" id="pf-btn-copy-sel">Copy to PC</button>
+          <button type="button" class="gx-btn" id="pf-btn-cancel-sel">Clear</button>
         </div>
       </div>
-      <div id="pf-list" class="pf-list"></div>
     </div>
   </div>
 

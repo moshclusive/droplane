@@ -70,21 +70,39 @@ pub fn find_cloudflared() -> Option<PathBuf> {
 }
 
 pub fn generate_remote_key() -> String {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id() as u128;
-    let mut x = ts ^ (pid.wrapping_mul(0x9e3779b97f4a7c15));
-    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut out = String::with_capacity(10);
-    for _ in 0..10 {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        out.push(ALPHABET[(x as usize) % ALPHABET.len()] as char);
+    let mut buf = [0u8; 16];
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        assert_eq!(status, 0, "BCryptGenRandom failed: {status:#x}");
     }
-    out
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom").expect("open /dev/urandom");
+        f.read_exact(&mut buf).expect("read /dev/urandom");
+    }
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    buf.iter()
+        .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
+        .collect()
 }
 
 pub fn status_json(state: &SharedState) -> serde_json::Value {

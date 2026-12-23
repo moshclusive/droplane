@@ -18,7 +18,7 @@ static SHARED_STATE: OnceLock<SharedState> = OnceLock::new();
 
 fn hub_sender() -> &'static broadcast::Sender<Bytes> {
     AUDIO_HUB_TX.get_or_init(|| {
-        let (tx, _) = broadcast::channel(64);
+        let (tx, _) = broadcast::channel(256);
         tx
     })
 }

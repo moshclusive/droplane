@@ -73,6 +73,8 @@ public class MainActivity extends Activity {
     private static final int REQ_MEDIA = 1002;
     private static final int REQ_CHAT_FILE = 1004;
     private static final int REQ_PERM = 1003;
+    private static final int REQ_SAVE_DIR_BASE = 1100;
+    private static final String[] SAVE_CAT_KEYS = {"videos", "images", "documents", "audio"};
 
     private static final int COL_BG = Color.parseColor("#F5F8FA");
     private static final int COL_CARD = Color.parseColor("#FFFFFF");
@@ -92,15 +94,14 @@ public class MainActivity extends Activity {
     private LinearLayout chatFilterBar, chatLinkBar;
     private TextView hdrSub;
     private TextView btnStoragePerm;
+    private TextView btnConn;
     private boolean recvSelectMode = false;
     private final java.util.LinkedHashSet<String> recvSelectedPaths = new java.util.LinkedHashSet<>();
     private TextView stopRingBanner;
     private FrameLayout contentHost;
-    private Button navSend, navRecv, navChat, navRules;
-    private ScrollView sendView, recvView, rulesView;
-    private LinearLayout sendBody, recvBody, chatFeed, chatPinnedBar, rulesBody;
-    private EditText rulesDirInput, ruleExtInput, ruleFolderInput;
-    private String rulesRenderedSig = "";
+    private Button navSend, navRecv, navChat, navSettings;
+    private ScrollView sendView, recvView, settingsView;
+    private LinearLayout sendBody, recvBody, chatFeed, chatPinnedBar, settingsBody;
     private LinearLayout chatView;
     private EditText chatInput, chatSearchInput;
     private MediaRecorder voiceRecorder;
@@ -145,17 +146,22 @@ public class MainActivity extends Activity {
 
     private String safePcName() {
         String n = DropLaneService.pcName;
-        if (n == null || n.trim().isEmpty() || "Searching PC...".equals(n.trim())) {
-            String u = DropLaneService.pcUrl;
-            if (u != null && !u.isEmpty()) {
-                try {
-                    String host = new URL(u).getHost();
-                    if (host != null && !host.isEmpty()) return host;
-                } catch (Exception ignored) {}
+        if (n != null) {
+            String cleaned = n.replace("\uD83D\uDCBB", "")
+                .replaceAll("[\\p{So}\\p{Cs}]+", "")
+                .trim();
+            if (!cleaned.isEmpty() && !"Searching PC...".equals(cleaned)) {
+                return cleaned;
             }
-            return "PC";
         }
-        return n.trim();
+        String u = DropLaneService.pcUrl;
+        if (u != null && !u.isEmpty()) {
+            try {
+                String host = new URL(u).getHost();
+                if (host != null && !host.isEmpty()) return host;
+            } catch (Exception ignored) {}
+        }
+        return "PC";
     }
 
     @Override
@@ -164,10 +170,10 @@ public class MainActivity extends Activity {
 
         ensureServiceStarted();
 
-        requestBasicPermissions();
         buildRootUi();
         handleIncomingIntent(getIntent());
         refreshUi();
+        uiTicker.postDelayed(this::requestBasicPermissions, 350);
     }
 
     @Override
@@ -202,6 +208,7 @@ public class MainActivity extends Activity {
                 new Thread(s::syncAllSmsMessages).start();
             }
             refreshUi();
+            uiTicker.postDelayed(this::maybePromptBatteryOptimizationOnce, 400);
         }
     }
 
@@ -264,8 +271,14 @@ public class MainActivity extends Activity {
         if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
             req.add(Manifest.permission.READ_CONTACTS);
         }
-        if (!req.isEmpty()) requestPermissions(req.toArray(new String[0]), REQ_PERM);
-        maybePromptBatteryOptimizationOnce();
+        if (checkSelfPermission(Manifest.permission.WRITE_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            req.add(Manifest.permission.WRITE_CONTACTS);
+        }
+        if (!req.isEmpty()) {
+            requestPermissions(req.toArray(new String[0]), REQ_PERM);
+        } else {
+            maybePromptBatteryOptimizationOnce();
+        }
     }
 
     private void maybePromptBatteryOptimizationOnce() {
@@ -426,8 +439,8 @@ public class MainActivity extends Activity {
         permLp.rightMargin = dp(6);
         topBar.addView(btnStoragePerm, permLp);
 
-        TextView btnConn = new TextView(this);
-        btnConn.setText("Connect PC");
+        btnConn = new TextView(this);
+        btnConn.setText(DropLaneService.connected ? "Switch PC" : "Connect PC");
         btnConn.setTextColor(Color.WHITE);
         btnConn.setTextSize(12);
         btnConn.setTypeface(null, Typeface.BOLD);
@@ -475,12 +488,17 @@ public class MainActivity extends Activity {
         recvView.addView(recvBody);
 
         chatView = buildChatView();
-        rulesView = buildRulesView();
+        settingsView = new ScrollView(this);
+        settingsView.setFillViewport(true);
+        settingsBody = new LinearLayout(this);
+        settingsBody.setOrientation(LinearLayout.VERTICAL);
+        settingsBody.setPadding(dp(16), dp(16), dp(16), dp(24));
+        settingsView.addView(settingsBody);
 
         contentHost.addView(sendView);
         contentHost.addView(recvView);
         contentHost.addView(chatView);
-        contentHost.addView(rulesView);
+        contentHost.addView(settingsView);
         root.addView(contentHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         View botDiv = new View(this);
@@ -495,11 +513,11 @@ public class MainActivity extends Activity {
         navSend = makeNavBtn("Send", v -> switchTab("send"));
         navRecv = makeNavBtn("Receive", v -> switchTab("receive"));
         navChat = makeNavBtn("Chat", v -> switchTab("chat"));
-        navRules = makeNavBtn("Rules", v -> switchTab("rules"));
+        navSettings = makeNavBtn("Settings", v -> switchTab("settings"));
         navBar.addView(navSend, new LinearLayout.LayoutParams(0, dp(42), 1f));
         navBar.addView(navRecv, new LinearLayout.LayoutParams(0, dp(42), 1f));
         navBar.addView(navChat, new LinearLayout.LayoutParams(0, dp(42), 1f));
-        navBar.addView(navRules, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        navBar.addView(navSettings, new LinearLayout.LayoutParams(0, dp(42), 1f));
 
         root.addView(navBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         setContentView(root);
@@ -526,21 +544,7 @@ public class MainActivity extends Activity {
                 }
             }, 1800);
         }
-        if ("rules".equals(t)) {
-            DropLaneService s = DropLaneService.getInstance();
-            if (s != null) s.refreshInfoNow();
-        }
         refreshUi();
-    }
-
-    private ScrollView buildRulesView() {
-        ScrollView sv = new ScrollView(this);
-        sv.setFillViewport(true);
-        rulesBody = new LinearLayout(this);
-        rulesBody.setOrientation(LinearLayout.VERTICAL);
-        rulesBody.setPadding(dp(16), dp(16), dp(16), dp(24));
-        sv.addView(rulesBody);
-        return sv;
     }
 
     private LinearLayout buildChatView() {
@@ -734,6 +738,7 @@ public class MainActivity extends Activity {
 
     private void refreshUi() {
         btnStoragePerm.setVisibility(hasFullStorageAccess() ? View.GONE : View.VISIBLE);
+        if (btnConn != null) btnConn.setText(DropLaneService.connected ? "Switch PC" : "Connect PC");
         stopRingBanner.setVisibility(DropLaneService.isRinging ? View.VISIBLE : View.GONE);
 
         if (DropLaneService.connected) {
@@ -759,16 +764,16 @@ public class MainActivity extends Activity {
         styleNavBtn(navSend, "send".equals(activeTab));
         styleNavBtn(navRecv, "receive".equals(activeTab));
         styleNavBtn(navChat, "chat".equals(activeTab));
-        styleNavBtn(navRules, "rules".equals(activeTab));
+        styleNavBtn(navSettings, "settings".equals(activeTab));
 
         sendView.setVisibility("send".equals(activeTab) ? View.VISIBLE : View.GONE);
         recvView.setVisibility("receive".equals(activeTab) ? View.VISIBLE : View.GONE);
         chatView.setVisibility("chat".equals(activeTab) ? View.VISIBLE : View.GONE);
-        rulesView.setVisibility("rules".equals(activeTab) ? View.VISIBLE : View.GONE);
+        settingsView.setVisibility("settings".equals(activeTab) ? View.VISIBLE : View.GONE);
 
         if ("send".equals(activeTab)) renderSendTab();
         else if ("receive".equals(activeTab)) renderReceiveTab();
-        else if ("rules".equals(activeTab)) renderRulesTab();
+        else if ("settings".equals(activeTab)) renderSettingsTab();
         else renderChatTab();
     }
 
@@ -1089,38 +1094,6 @@ public class MainActivity extends Activity {
         } else {
             shutdownCardText = null;
         }
-
-        // Connected PC status card
-        LinearLayout pcCard = new LinearLayout(this);
-        pcCard.setOrientation(LinearLayout.HORIZONTAL);
-        pcCard.setGravity(Gravity.CENTER_VERTICAL);
-        pcCard.setBackground(roundRect(COL_CARD, COL_BORDER, 16));
-        pcCard.setPadding(dp(14), dp(14), dp(14), dp(14));
-        LinearLayout.LayoutParams pcLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        pcLp.topMargin = dp(12);
-
-        IconBadgeView pcBadge = new IconBadgeView(this, "pc", COL_ACCENT, COL_ACCENT_SOFT);
-        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(dp(42), dp(42));
-        pbLp.rightMargin = dp(12);
-        pcCard.addView(pcBadge, pbLp);
-
-        LinearLayout pcInfo = new LinearLayout(this);
-        pcInfo.setOrientation(LinearLayout.VERTICAL);
-        TextView pcT = new TextView(this);
-        pcT.setText(DropLaneService.connected ? safePcName() : (DropLaneService.pcUrl.isEmpty() ? "No PC connected" : DropLaneService.pcUrl.replace("http://", "")));
-        pcT.setTextColor(COL_TEXT);
-        pcT.setTextSize(15);
-        pcT.setTypeface(null, Typeface.BOLD);
-        pcInfo.addView(pcT);
-
-        TextView pcS = new TextView(this);
-        pcS.setText(DropLaneService.connected ? "Online • Ready (Port 4747)" : "Tap Connect PC to link");
-        pcS.setTextColor(DropLaneService.connected ? COL_ACCENT : COL_MUTED);
-        pcS.setTextSize(12);
-        pcInfo.addView(pcS);
-        pcCard.addView(pcInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        sendBody.addView(pcCard, pcLp);
     }
 
     private LinearLayout.LayoutParams tileLp(boolean left) {
@@ -1347,7 +1320,7 @@ public class MainActivity extends Activity {
         hero.addView(statusBadge, sbLp);
 
         Button pauseBtn = new Button(this);
-        pauseBtn.setText(paused ? "▶ Resume Receiving" : "⏸ Pause Receiving");
+        pauseBtn.setText(paused ? "▸ Resume Receiving" : "❚❚ Pause Receiving");
         pauseBtn.setAllCaps(false);
         pauseBtn.setTextSize(13.5f);
         pauseBtn.setTypeface(null, Typeface.BOLD);
@@ -1362,100 +1335,7 @@ public class MainActivity extends Activity {
         hero.addView(pauseBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
         recvBody.addView(hero, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 2. Organized Preferences Card
-        TextView prefHead = new TextView(this);
-        prefHead.setText("PREFERENCES");
-        prefHead.setTextColor(COL_MUTED);
-        prefHead.setTextSize(11);
-        prefHead.setTypeface(null, Typeface.BOLD);
-        prefHead.setPadding(dp(4), dp(16), 0, dp(6));
-        recvBody.addView(prefHead);
-
-        LinearLayout prefCard = new LinearLayout(this);
-        prefCard.setOrientation(LinearLayout.VERTICAL);
-        prefCard.setBackground(roundRect(COL_CARD, COL_BORDER, 16));
-
-        boolean keepBg = getSharedPreferences("droplane", MODE_PRIVATE).getBoolean("keep_bg_active", false);
-        prefCard.addView(makePrefRow(
-            "Keep Active in Background",
-            keepBg ? "Instant PC sends even when app is closed" : "Battery-saver • Receives queued files when opened",
-            keepBg ? "ON" : "OFF",
-            keepBg,
-            v -> {
-                boolean next = !getSharedPreferences("droplane", MODE_PRIVATE).getBoolean("keep_bg_active", false);
-                DropLaneService s = DropLaneService.getInstance();
-                if (s != null) {
-                    s.setKeepBgActive(next);
-                } else {
-                    getSharedPreferences("droplane", MODE_PRIVATE).edit().putBoolean("keep_bg_active", next).apply();
-                    DropLaneService.keepBgActive = next;
-                }
-                Toast.makeText(this, next ? "Background receive ON" : "Battery-saver mode ON", Toast.LENGTH_SHORT).show();
-                renderReceiveTab();
-            }
-        ));
-        prefCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
-
-        boolean camOn = DropLaneService.autoCameraSync;
-        prefCard.addView(makePrefRow("Cam Sync", "Auto-send new camera photos to PC", camOn ? "ON" : "OFF", camOn, v -> {
-            DropLaneService s = DropLaneService.getInstance();
-            if (s != null) s.setAutoCameraSync(!DropLaneService.autoCameraSync);
-        }));
-        prefCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
-
-        boolean autoU = DropLaneService.autoOpenLinks;
-        prefCard.addView(makePrefRow("Auto-Open Links", "Open received links automatically", autoU ? "ON" : "OFF", autoU, v -> {
-            DropLaneService s = DropLaneService.getInstance();
-            if (s != null) s.setAutoOpenLinks(!DropLaneService.autoOpenLinks);
-        }));
-        prefCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
-
-        boolean mirrorOn = DropLaneNotifService.isEnabled(this);
-        prefCard.addView(makePrefRow("Message Mirror", "Show SMS & app alerts on PC", mirrorOn ? "ON" : "Setup", mirrorOn, v -> {
-            try {
-                startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
-                Toast.makeText(this, "Enable DropLane Message Mirror", Toast.LENGTH_LONG).show();
-            } catch (Exception ignored) {}
-        }));
-        prefCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
-
-        boolean smsOk = checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED;
-        prefCard.addView(makePrefRow("Sync All SMS", smsOk ? "Send phone SMS inbox to PC reader" : "Grant SMS access to read messages on PC", smsOk ? "Sync" : "Allow", smsOk, v -> {
-            if (!smsOk) {
-                requestPermissions(new String[]{Manifest.permission.READ_SMS, Manifest.permission.READ_CONTACTS}, REQ_PERM);
-                return;
-            }
-            DropLaneService s = DropLaneService.getInstance();
-            if (s != null) {
-                new Thread(s::syncAllSmsMessages).start();
-                Toast.makeText(this, "Syncing all SMS to PC...", Toast.LENGTH_SHORT).show();
-            }
-        }));
-        prefCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
-
-        boolean bgUnrestricted = true;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            try {
-                android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
-                bgUnrestricted = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
-            } catch (Exception ignored) {}
-        }
-        final boolean isUnres = bgUnrestricted;
-        prefCard.addView(makePrefRow("Background Receive", isUnres ? "Always ready even when app is closed" : "Allow unrestricted battery to receive with app closed", isUnres ? "ON" : "Allow", isUnres, v -> {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                try {
-                    Intent bi = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
-                    startActivity(bi);
-                } catch (Exception e) {
-                    try { startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); } catch (Exception ignored) {}
-                }
-            } else {
-                Toast.makeText(this, "Background sync is already enabled", Toast.LENGTH_SHORT).show();
-            }
-        }));
-        recvBody.addView(prefCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        // 3. Saved Files Card
+        // 2. Saved Files Card (Preferences & Privacy moved to Settings tab)
         LinearLayout folderCard = new LinearLayout(this);
         folderCard.setOrientation(LinearLayout.VERTICAL);
         folderCard.setBackground(roundRect(COL_CARD, COL_BORDER, 16));
@@ -1564,203 +1444,319 @@ public class MainActivity extends Activity {
         }
     }
 
-    private TextView rulesLabel(String text, float size, int color, boolean bold) {
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextSize(size);
-        tv.setTextColor(color);
-        if (bold) tv.setTypeface(null, Typeface.BOLD);
-        return tv;
-    }
+    private void renderSettingsTab() {
+        settingsBody.removeAllViews();
+        android.content.SharedPreferences sp = getSharedPreferences("droplane", MODE_PRIVATE);
 
-    private void renderRulesTab() {
-        String sig = (DropLaneService.pcSaveDir == null ? "" : DropLaneService.pcSaveDir)
-            + "|" + String.valueOf(DropLaneService.folderRules);
-        if (sig.equals(rulesRenderedSig) && rulesBody.getChildCount() > 0) return;
-        rulesRenderedSig = sig;
-        rulesBody.removeAllViews();
+        TextView pageTitle = new TextView(this);
+        pageTitle.setText("Settings");
+        pageTitle.setTextColor(COL_TEXT);
+        pageTitle.setTextSize(20);
+        pageTitle.setTypeface(null, Typeface.BOLD);
+        pageTitle.setPadding(dp(4), 0, 0, dp(2));
+        settingsBody.addView(pageTitle);
 
-        rulesBody.addView(rulesLabel("Folder Rules & Save Location", 20, COL_TEXT, true));
-        TextView sub = rulesLabel("Set these directly from your phone — they apply on the PC.", 12.5f, COL_MUTED, false);
-        sub.setPadding(0, dp(4), 0, dp(12));
-        rulesBody.addView(sub);
+        // 1. Phone Identity & Privacy Card
+        TextView idHead = new TextView(this);
+        idHead.setText("IDENTITY & PRIVACY");
+        idHead.setTextColor(COL_MUTED);
+        idHead.setTextSize(11);
+        idHead.setTypeface(null, Typeface.BOLD);
+        idHead.setPadding(dp(4), dp(14), 0, dp(6));
+        settingsBody.addView(idHead);
 
-        LinearLayout dirCard = new LinearLayout(this);
-        dirCard.setOrientation(LinearLayout.VERTICAL);
-        dirCard.setBackground(roundRect(COL_CARD, COL_BORDER, 14));
-        dirCard.setPadding(dp(14), dp(12), dp(14), dp(12));
-        dirCard.addView(rulesLabel("Save Location on PC", 14, COL_TEXT, true));
-        TextView dirHint = rulesLabel("Where files sent from this phone are saved on your PC", 11.5f, COL_MUTED, false);
-        dirHint.setPadding(0, dp(2), 0, dp(8));
-        dirCard.addView(dirHint);
-        rulesDirInput = new EditText(this);
-        rulesDirInput.setText(DropLaneService.pcSaveDir == null ? "" : DropLaneService.pcSaveDir);
-        rulesDirInput.setHint("e.g. C:\\Users\\You\\Downloads\\DropLane");
-        rulesDirInput.setTextColor(COL_TEXT);
-        rulesDirInput.setHintTextColor(COL_MUTED);
-        rulesDirInput.setTextSize(13);
-        rulesDirInput.setSingleLine(true);
-        rulesDirInput.setBackground(roundRect(COL_BG, COL_BORDER, 10));
-        rulesDirInput.setPadding(dp(10), dp(8), dp(10), dp(8));
-        dirCard.addView(rulesDirInput);
-        Button setDirBtn = new Button(this);
-        setDirBtn.setText("Set Location");
-        setDirBtn.setAllCaps(false);
-        setDirBtn.setTextColor(Color.WHITE);
-        setDirBtn.setTypeface(null, Typeface.BOLD);
-        setDirBtn.setStateListAnimator(null);
-        setDirBtn.setBackground(roundRect(COL_ACCENT, 0, 12));
-        setDirBtn.setOnClickListener(v -> {
-            String dir = rulesDirInput.getText().toString().trim();
-            if (dir.isEmpty()) {
-                Toast.makeText(this, "Enter a save location", Toast.LENGTH_SHORT).show();
+        LinearLayout privCard = new LinearLayout(this);
+        privCard.setOrientation(LinearLayout.VERTICAL);
+        privCard.setBackground(roundRect(COL_CARD, COL_BORDER, 16));
+
+        LinearLayout nameBox = new LinearLayout(this);
+        nameBox.setOrientation(LinearLayout.VERTICAL);
+        nameBox.setPadding(dp(14), dp(12), dp(14), dp(12));
+        TextView nameLbl = new TextView(this);
+        nameLbl.setText("Phone Name");
+        nameLbl.setTextColor(COL_TEXT);
+        nameLbl.setTextSize(13.5f);
+        nameLbl.setTypeface(null, Typeface.BOLD);
+        nameBox.addView(nameLbl);
+
+        TextView nameDesc = new TextView(this);
+        nameDesc.setText("Shown on your PC for transfers, chat & controls");
+        nameDesc.setTextColor(COL_MUTED);
+        nameDesc.setTextSize(11.5f);
+        nameDesc.setPadding(0, dp(1), 0, dp(8));
+        nameBox.addView(nameDesc);
+
+        LinearLayout nameRow = new LinearLayout(this);
+        nameRow.setOrientation(LinearLayout.HORIZONTAL);
+        nameRow.setGravity(Gravity.CENTER_VERTICAL);
+        final EditText nameEd = new EditText(this);
+        String curName = DropLaneService.deviceName;
+        if (curName == null || curName.trim().isEmpty()) {
+            curName = sp.getString("device_name", Build.MODEL != null ? Build.MODEL : "Android Phone");
+        }
+        nameEd.setText(curName);
+        nameEd.setHint("Phone Name");
+        nameEd.setTextColor(COL_TEXT);
+        nameEd.setHintTextColor(COL_MUTED);
+        nameEd.setTextSize(13.5f);
+        nameEd.setSingleLine(true);
+        nameEd.setBackground(roundRect(COL_BG, COL_BORDER, 10));
+        nameEd.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout.LayoutParams neLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        neLp.rightMargin = dp(8);
+        nameRow.addView(nameEd, neLp);
+
+        TextView saveNameBtn = new TextView(this);
+        saveNameBtn.setText("Save");
+        saveNameBtn.setTextColor(Color.WHITE);
+        saveNameBtn.setTextSize(12.5f);
+        saveNameBtn.setTypeface(null, Typeface.BOLD);
+        saveNameBtn.setBackground(roundRect(COL_ACCENT, 0, 10));
+        saveNameBtn.setPadding(dp(16), dp(9), dp(16), dp(9));
+        saveNameBtn.setOnClickListener(v -> {
+            String nextName = nameEd.getText().toString().trim();
+            if (nextName.isEmpty()) {
+                Toast.makeText(this, "Enter a phone name", Toast.LENGTH_SHORT).show();
                 return;
             }
             DropLaneService s = DropLaneService.getInstance();
-            if (s == null) { Toast.makeText(this, "Reconnecting...", Toast.LENGTH_SHORT).show(); return; }
-            s.savePhoneSettings(dir, null);
+            if (s != null) {
+                s.setDeviceName(nextName);
+            } else {
+                sp.edit().putString("device_name", nextName).apply();
+                DropLaneService.deviceName = nextName;
+            }
+            Toast.makeText(this, "Phone name saved", Toast.LENGTH_SHORT).show();
         });
-        LinearLayout.LayoutParams sdLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
-        sdLp.topMargin = dp(10);
-        dirCard.addView(setDirBtn, sdLp);
-        LinearLayout.LayoutParams dcLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dcLp.bottomMargin = dp(12);
-        rulesBody.addView(dirCard, dcLp);
+        nameRow.addView(saveNameBtn);
+        nameBox.addView(nameRow);
+        privCard.addView(nameBox);
+        privCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
 
-        LinearLayout rulesCard = new LinearLayout(this);
-        rulesCard.setOrientation(LinearLayout.VERTICAL);
-        rulesCard.setBackground(roundRect(COL_CARD, COL_BORDER, 14));
-        rulesCard.setPadding(dp(14), dp(12), dp(14), dp(12));
-        rulesCard.addView(rulesLabel("Custom Folder Rules", 14, COL_TEXT, true));
-        TextView ruleHint = rulesLabel("e.g. pdf → Documents, apk → Apps, mp4 → Videos", 11.5f, COL_MUTED, false);
-        ruleHint.setPadding(0, dp(2), 0, dp(8));
-        rulesCard.addView(ruleHint);
+        boolean browseOn = sp.getBoolean("allow_browse_files", true);
+        privCard.addView(makePrefRow("Allow PC to Browse & Copy Files", "Let paired PC view and copy phone storage files", browseOn ? "ON" : "OFF", browseOn, v -> {
+            boolean next = !sp.getBoolean("allow_browse_files", true);
+            DropLaneService s = DropLaneService.getInstance();
+            if (s != null) s.setAllowBrowseFiles(next);
+            else { sp.edit().putBoolean("allow_browse_files", next).apply(); DropLaneService.allowBrowseFiles = next; }
+            renderSettingsTab();
+        }));
+        privCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
 
-        JSONArray rules = DropLaneService.folderRules != null ? DropLaneService.folderRules : new JSONArray();
-        if (rules.length() == 0) {
-            rulesCard.addView(rulesLabel("No custom rules yet. Add one below.", 12, COL_MUTED, false));
+        boolean smsAllowOn = sp.getBoolean("allow_sms_to_pc", true);
+        privCard.addView(makePrefRow("Allow SMS & OTP to PC", "Sync incoming SMS and OTP codes to your PC", smsAllowOn ? "ON" : "OFF", smsAllowOn, v -> {
+            boolean next = !sp.getBoolean("allow_sms_to_pc", true);
+            DropLaneService s = DropLaneService.getInstance();
+            if (s != null) s.setAllowSmsToPc(next);
+            else { sp.edit().putBoolean("allow_sms_to_pc", next).apply(); DropLaneService.allowSmsToPc = next; }
+            renderSettingsTab();
+        }));
+        privCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        boolean notifAllowOn = sp.getBoolean("allow_notifs_to_pc", true);
+        privCard.addView(makePrefRow("Allow App Notifications to PC", "Forward app notification alerts to your PC", notifAllowOn ? "ON" : "OFF", notifAllowOn, v -> {
+            boolean next = !sp.getBoolean("allow_notifs_to_pc", true);
+            DropLaneService s = DropLaneService.getInstance();
+            if (s != null) s.setAllowNotifsToPc(next);
+            else { sp.edit().putBoolean("allow_notifs_to_pc", next).apply(); DropLaneService.allowNotifsToPc = next; }
+            renderSettingsTab();
+        }));
+        privCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        boolean contactsAllowOn = sp.getBoolean("allow_contacts_sync", true);
+        privCard.addView(makePrefRow("Allow Contacts Backup & Import", "Let PC export or import phone contacts CSV", contactsAllowOn ? "ON" : "OFF", contactsAllowOn, v -> {
+            boolean next = !sp.getBoolean("allow_contacts_sync", true);
+            DropLaneService s = DropLaneService.getInstance();
+            if (s != null) s.setAllowContactsSync(next);
+            else { sp.edit().putBoolean("allow_contacts_sync", next).apply(); DropLaneService.allowContactsSync = next; }
+            renderSettingsTab();
+        }));
+        settingsBody.addView(privCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 2. Preferences Card
+        TextView prefHead = new TextView(this);
+        prefHead.setText("PREFERENCES");
+        prefHead.setTextColor(COL_MUTED);
+        prefHead.setTextSize(11);
+        prefHead.setTypeface(null, Typeface.BOLD);
+        prefHead.setPadding(dp(4), dp(16), 0, dp(6));
+        settingsBody.addView(prefHead);
+
+        LinearLayout prefCard = new LinearLayout(this);
+        prefCard.setOrientation(LinearLayout.VERTICAL);
+        prefCard.setBackground(roundRect(COL_CARD, COL_BORDER, 16));
+
+        boolean keepBg = sp.getBoolean("keep_bg_active", false);
+        prefCard.addView(makePrefRow(
+            "Keep Active in Background",
+            keepBg ? "Instant PC sends even when app is closed" : "Battery-saver • Receives queued files when opened",
+            keepBg ? "ON" : "OFF",
+            keepBg,
+            v -> {
+                boolean next = !sp.getBoolean("keep_bg_active", false);
+                DropLaneService s = DropLaneService.getInstance();
+                if (s != null) s.setKeepBgActive(next);
+                else {
+                    sp.edit().putBoolean("keep_bg_active", next).apply();
+                    DropLaneService.keepBgActive = next;
+                }
+                Toast.makeText(this, next ? "Background receive ON" : "Battery-saver mode ON", Toast.LENGTH_SHORT).show();
+                renderSettingsTab();
+            }
+        ));
+        prefCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        boolean camOn = DropLaneService.autoCameraSync;
+        prefCard.addView(makePrefRow("Cam Sync", "Auto-send new camera photos to PC", camOn ? "ON" : "OFF", camOn, v -> {
+            DropLaneService s = DropLaneService.getInstance();
+            if (s != null) s.setAutoCameraSync(!DropLaneService.autoCameraSync);
+            renderSettingsTab();
+        }));
+        prefCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        boolean autoU = DropLaneService.autoOpenLinks;
+        prefCard.addView(makePrefRow("Auto-Open Links", "Open received links automatically", autoU ? "ON" : "OFF", autoU, v -> {
+            DropLaneService s = DropLaneService.getInstance();
+            if (s != null) s.setAutoOpenLinks(!DropLaneService.autoOpenLinks);
+            renderSettingsTab();
+        }));
+        prefCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        boolean mirrorOn = DropLaneNotifService.isEnabled(this);
+        prefCard.addView(makePrefRow("Message Mirror", "Show SMS & app alerts on PC", mirrorOn ? "ON" : "Setup", mirrorOn, v -> {
+            try {
+                startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+                Toast.makeText(this, "Enable DropLane Message Mirror", Toast.LENGTH_LONG).show();
+            } catch (Exception ignored) {}
+        }));
+        prefCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        boolean smsOk = checkSelfPermission(Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED;
+        prefCard.addView(makePrefRow("Sync All SMS", smsOk ? "Send phone SMS inbox to PC reader" : "Grant SMS access to read messages on PC", smsOk ? "Sync" : "Allow", smsOk, v -> {
+            if (!smsOk) {
+                requestPermissions(new String[]{Manifest.permission.READ_SMS, Manifest.permission.READ_CONTACTS}, REQ_PERM);
+                return;
+            }
+            DropLaneService s = DropLaneService.getInstance();
+            if (s != null) {
+                new Thread(s::syncAllSmsMessages).start();
+                Toast.makeText(this, "Syncing all SMS to PC...", Toast.LENGTH_SHORT).show();
+            }
+        }));
+        prefCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        boolean bgUnrestricted = true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+                bgUnrestricted = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+            } catch (Exception ignored) {}
         }
-        for (int i = 0; i < rules.length(); i++) {
-            final int idx = i;
-            JSONObject r = rules.optJSONObject(i);
-            if (r == null) continue;
+        final boolean isUnres = bgUnrestricted;
+        prefCard.addView(makePrefRow("Background Receive", isUnres ? "Always ready even when app is closed" : "Allow unrestricted battery to receive with app closed", isUnres ? "ON" : "Allow", isUnres, v -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                try {
+                    Intent bi = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
+                    startActivity(bi);
+                } catch (Exception e) {
+                    try { startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); } catch (Exception ignored) {}
+                }
+            } else {
+                Toast.makeText(this, "Background sync is already enabled", Toast.LENGTH_SHORT).show();
+            }
+        }));
+        settingsBody.addView(prefCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 3. Category Save Locations Card
+        TextView saveLocHead = new TextView(this);
+        saveLocHead.setText("SAVE LOCATIONS");
+        saveLocHead.setTextColor(COL_MUTED);
+        saveLocHead.setTextSize(11);
+        saveLocHead.setTypeface(null, Typeface.BOLD);
+        saveLocHead.setPadding(dp(4), dp(16), 0, dp(6));
+        settingsBody.addView(saveLocHead);
+
+        LinearLayout saveLocCard = new LinearLayout(this);
+        saveLocCard.setOrientation(LinearLayout.VERTICAL);
+        saveLocCard.setBackground(roundRect(COL_CARD, COL_BORDER, 16));
+        String[][] saveCats = {
+            {"videos", "Videos", "Includes .srt & .vtt subtitles"},
+            {"images", "Images", "Photos & graphics"},
+            {"documents", "Documents", "PDF, Office, TXT & more"},
+            {"audio", "Audio", "Music & recordings"}
+        };
+        for (int ci = 0; ci < saveCats.length; ci++) {
+            final int catIdx = ci;
+            final String catKey = saveCats[ci][0];
+            final String catLabel = saveCats[ci][1];
+            final String catHint = saveCats[ci][2];
+            String savedPath = sp.getString("save_dir_" + catKey, "");
+            boolean isCustom = savedPath != null && !savedPath.trim().isEmpty();
+            String dispPath = isCustom ? savedPath.trim().replace(Environment.getExternalStorageDirectory().getAbsolutePath(), "Internal Storage") : "Default (DropLane)";
+
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(0, dp(4), 0, dp(4));
-            TextView chip = rulesLabel("." + r.optString("ext") + "  →  " + r.optString("folder"), 13, COL_ACCENT, true);
-            chip.setBackground(roundRect(COL_ACCENT_SOFT, 0, 10));
-            chip.setPadding(dp(10), dp(6), dp(10), dp(6));
-            row.addView(chip, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            TextView rm = rulesLabel("✕", 14, Color.parseColor("#DC2626"), true);
-            rm.setPadding(dp(12), dp(6), dp(4), dp(6));
-            rm.setOnClickListener(v -> {
-                try {
-                    JSONArray next = new JSONArray();
-                    for (int j = 0; j < rules.length(); j++) {
-                        if (j == idx) continue;
-                        JSONObject o = rules.optJSONObject(j);
-                        if (o != null) next.put(o);
-                    }
-                    DropLaneService s = DropLaneService.getInstance();
-                    if (s != null) s.savePhoneSettings(null, next);
-                } catch (Exception ignored) {}
+            row.setPadding(dp(14), dp(10), dp(12), dp(10));
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            TextView tvTitle = new TextView(this);
+            tvTitle.setText(catLabel);
+            tvTitle.setTextColor(COL_TEXT);
+            tvTitle.setTextSize(13.5f);
+            tvTitle.setTypeface(null, Typeface.BOLD);
+            col.addView(tvTitle);
+
+            TextView tvSub = new TextView(this);
+            tvSub.setText(catHint + " • " + dispPath);
+            tvSub.setTextColor(COL_MUTED);
+            tvSub.setTextSize(11);
+            tvSub.setSingleLine(true);
+            tvSub.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            col.addView(tvSub);
+            row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView defBtn = new TextView(this);
+            defBtn.setText("Default");
+            defBtn.setTextSize(11);
+            defBtn.setTypeface(null, Typeface.BOLD);
+            defBtn.setTextColor(!isCustom ? COL_ACCENT : COL_MUTED);
+            defBtn.setBackground(roundRect(!isCustom ? COL_ACCENT_SOFT : COL_BG, !isCustom ? 0 : COL_BORDER, 10));
+            defBtn.setPadding(dp(9), dp(5), dp(9), dp(5));
+            defBtn.setOnClickListener(v -> {
+                sp.edit().putString("save_dir_" + catKey, "").apply();
+                renderSettingsTab();
             });
-            row.addView(rm);
-            rulesCard.addView(row);
-        }
+            LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            dLp.leftMargin = dp(6);
+            dLp.rightMargin = dp(5);
+            row.addView(defBtn, dLp);
 
-        LinearLayout addRow = new LinearLayout(this);
-        addRow.setOrientation(LinearLayout.HORIZONTAL);
-        addRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams arLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        arLp.topMargin = dp(8);
-        ruleExtInput = new EditText(this);
-        ruleExtInput.setHint("ext (pdf)");
-        ruleExtInput.setTextColor(COL_TEXT);
-        ruleExtInput.setHintTextColor(COL_MUTED);
-        ruleExtInput.setTextSize(12.5f);
-        ruleExtInput.setSingleLine(true);
-        ruleExtInput.setBackground(roundRect(COL_BG, COL_BORDER, 10));
-        ruleExtInput.setPadding(dp(8), dp(6), dp(8), dp(6));
-        addRow.addView(ruleExtInput, new LinearLayout.LayoutParams(dp(84), ViewGroup.LayoutParams.WRAP_CONTENT));
-        ruleFolderInput = new EditText(this);
-        ruleFolderInput.setHint("Folder name");
-        ruleFolderInput.setTextColor(COL_TEXT);
-        ruleFolderInput.setHintTextColor(COL_MUTED);
-        ruleFolderInput.setTextSize(12.5f);
-        ruleFolderInput.setSingleLine(true);
-        ruleFolderInput.setBackground(roundRect(COL_BG, COL_BORDER, 10));
-        ruleFolderInput.setPadding(dp(8), dp(6), dp(8), dp(6));
-        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        fLp.leftMargin = dp(6);
-        fLp.rightMargin = dp(6);
-        addRow.addView(ruleFolderInput, fLp);
-        Button addBtn = new Button(this);
-        addBtn.setText("+ Add");
-        addBtn.setAllCaps(false);
-        addBtn.setTextSize(12);
-        addBtn.setTextColor(COL_ACCENT);
-        addBtn.setTypeface(null, Typeface.BOLD);
-        addBtn.setStateListAnimator(null);
-        addBtn.setBackground(roundRect(COL_ACCENT_SOFT, 0, 12));
-        addBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
-        addBtn.setOnClickListener(v -> {
-            String ext = ruleExtInput.getText().toString().trim().replace(".", "").toLowerCase();
-            String folder = ruleFolderInput.getText().toString().trim();
-            if (ext.isEmpty() || folder.isEmpty()) {
-                Toast.makeText(this, "Enter extension and folder name", Toast.LENGTH_SHORT).show();
-                return;
+            TextView pickBtn = new TextView(this);
+            pickBtn.setText("Choose");
+            pickBtn.setTextSize(11);
+            pickBtn.setTypeface(null, Typeface.BOLD);
+            pickBtn.setTextColor(isCustom ? Color.WHITE : COL_ACCENT);
+            pickBtn.setBackground(roundRect(isCustom ? COL_ACCENT : COL_ACCENT_SOFT, 0, 10));
+            pickBtn.setPadding(dp(9), dp(5), dp(9), dp(5));
+            pickBtn.setOnClickListener(v -> {
+                try {
+                    Intent pi = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                    pi.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    startActivityForResult(pi, REQ_SAVE_DIR_BASE + catIdx);
+                } catch (Exception e) {
+                    Toast.makeText(this, "Folder picker unavailable", Toast.LENGTH_SHORT).show();
+                }
+            });
+            row.addView(pickBtn);
+
+            saveLocCard.addView(row);
+            if (ci < saveCats.length - 1) {
+                saveLocCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
             }
-            try {
-                JSONArray next = new JSONArray();
-                JSONArray cur = DropLaneService.folderRules != null ? DropLaneService.folderRules : new JSONArray();
-                for (int j = 0; j < cur.length(); j++) {
-                    JSONObject o = cur.optJSONObject(j);
-                    if (o != null) next.put(o);
-                }
-                JSONObject nr = new JSONObject();
-                nr.put("ext", ext);
-                nr.put("folder", folder);
-                next.put(nr);
-                DropLaneService s = DropLaneService.getInstance();
-                if (s != null) s.savePhoneSettings(null, next);
-            } catch (Exception ignored) {}
-        });
-        addRow.addView(addBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
-        rulesCard.addView(addRow, arLp);
-
-        Button presetBtn = new Button(this);
-        presetBtn.setText("Use Smart Folder Presets");
-        presetBtn.setAllCaps(false);
-        presetBtn.setTextSize(12.5f);
-        presetBtn.setTextColor(COL_ACCENT);
-        presetBtn.setTypeface(null, Typeface.BOLD);
-        presetBtn.setStateListAnimator(null);
-        presetBtn.setBackground(roundRect(COL_BG, COL_BORDER, 12));
-        presetBtn.setOnClickListener(v -> {
-            try {
-                String[][] preset = {
-                    {"jpg", "Photos"}, {"jpeg", "Photos"}, {"png", "Photos"},
-                    {"mp4", "Videos"}, {"mkv", "Videos"},
-                    {"pdf", "Documents"}, {"docx", "Documents"}, {"txt", "Documents"},
-                    {"mp3", "Audio"}, {"apk", "Apps"}, {"zip", "Archives"}
-                };
-                JSONArray next = new JSONArray();
-                for (String[] p : preset) {
-                    JSONObject o = new JSONObject();
-                    o.put("ext", p[0]);
-                    o.put("folder", p[1]);
-                    next.put(o);
-                }
-                DropLaneService s = DropLaneService.getInstance();
-                if (s != null) s.savePhoneSettings(null, next);
-            } catch (Exception ignored) {}
-        });
-        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
-        pbLp.topMargin = dp(10);
-        rulesCard.addView(presetBtn, pbLp);
-        rulesBody.addView(rulesCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        settingsBody.addView(saveLocCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
     private void renderChatFilterBars() {
@@ -2150,29 +2146,40 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
         }
         if (mime == null && fileName != null) {
-            int dot = fileName.lastIndexOf('.');
-            if (dot >= 0 && dot + 1 < fileName.length()) {
-                String ext = fileName.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
-                mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
-            }
+            mime = DropLaneFileProvider.mimeForName(fileName);
         }
         if (mime == null && uri != null && uri.getLastPathSegment() != null) {
-            String seg = uri.getLastPathSegment();
-            int dot = seg.lastIndexOf('.');
-            if (dot >= 0 && dot + 1 < seg.length()) {
-                String ext = seg.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
-                mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
-            }
+            mime = DropLaneFileProvider.mimeForName(uri.getLastPathSegment());
         }
         return (mime != null && !mime.isEmpty()) ? mime : "*/*";
+    }
+
+    private boolean checkCanInstallApk(String mime, String fileName) {
+        boolean isApk = "application/vnd.android.package-archive".equalsIgnoreCase(mime)
+            || (fileName != null && fileName.toLowerCase(java.util.Locale.ROOT).endsWith(".apk"));
+        if (isApk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+            Toast.makeText(this, "Allow 'Install unknown apps' for DropLane, then tap Open again", Toast.LENGTH_LONG).show();
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+            } catch (Exception e) {
+                String msg = e.getMessage() != null && !e.getMessage().isEmpty() ? e.getMessage() : "Open Settings > Install unknown apps";
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+            }
+            return false;
+        }
+        return true;
     }
 
     private void openContentUri(String uriStr, String fileName) {
         Uri u = Uri.parse(uriStr);
         String mime = resolveMimeType(u, fileName);
+        if (fileName != null && fileName.toLowerCase(java.util.Locale.ROOT).endsWith(".apk")) {
+            mime = "application/vnd.android.package-archive";
+        }
+        if (!checkCanInstallApk(mime, fileName)) return;
         Intent i = new Intent(Intent.ACTION_VIEW);
         i.setDataAndType(u, mime);
-        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try {
             i.setClipData(android.content.ClipData.newRawUri("file", u));
         } catch (Exception ignored) {}
@@ -2182,10 +2189,11 @@ public class MainActivity extends Activity {
             try {
                 Intent chooser = new Intent(Intent.ACTION_VIEW);
                 chooser.setDataAndType(u, "*/*");
-                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(Intent.createChooser(chooser, "Open with").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(Intent.createChooser(chooser, "Open with"));
             } catch (Exception e2) {
-                Toast.makeText(this, "No app found to open " + (fileName != null ? fileName : "file"), Toast.LENGTH_LONG).show();
+                String msg = e2.getMessage() != null && !e2.getMessage().isEmpty() ? e2.getMessage() : e.getMessage();
+                Toast.makeText(this, (msg != null && !msg.isEmpty()) ? msg : ("No app found to open " + (fileName != null ? fileName : "file")), Toast.LENGTH_LONG).show();
             }
         }
     }
@@ -2193,73 +2201,209 @@ public class MainActivity extends Activity {
     private void openFolderContaining(File f) {
         File dir = f != null ? f.getParentFile() : null;
         if (dir == null) dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropLane");
-        openFolder(dir);
+        showFolderDialog(dir, f != null ? f.getName() : null);
+    }
+
+    private File resolveExistingSavedFile(File f) {
+        if (f != null && f.exists()) return f;
+        if (f == null) return null;
+        String nm = f.getName();
+        File dlDef = new File(new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropLane"), nm);
+        if (dlDef.exists()) return dlDef;
+        android.content.SharedPreferences sp = getSharedPreferences("droplane", MODE_PRIVATE);
+        for (String cat : SAVE_CAT_KEYS) {
+            String custom = sp.getString("save_dir_" + cat, "");
+            if (custom != null && !custom.trim().isEmpty()) {
+                File cand = new File(new File(custom.trim()), nm);
+                if (cand.exists()) return cand;
+            }
+        }
+        return f;
     }
 
     private void openFolder(File dir) {
-        String rel = "";
-        try {
-            File ext = Environment.getExternalStorageDirectory();
-            rel = dir.getCanonicalPath();
-            String extPath = ext.getCanonicalPath();
-            if (rel.startsWith(extPath)) {
-                rel = rel.substring(extPath.length());
-                while (rel.startsWith("/") || rel.startsWith("\\")) rel = rel.substring(1);
-            }
-        } catch (Exception ignored) {
-            rel = "Download/DropLane";
-        }
-        String docId = "primary:" + rel.replace('\\', '/');
-        Uri docUri = Uri.parse("content://com.android.externalstorage.documents/document/" + Uri.encode(docId));
-        try {
-            Intent i = new Intent(Intent.ACTION_VIEW);
-            i.setDataAndType(docUri, android.provider.DocumentsContract.Document.MIME_TYPE_DIR);
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
-            return;
-        } catch (Exception ignored) {}
-        // Safe fallback 1: Downloads app / system file manager
-        try {
-            Intent dl = new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS);
-            dl.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(dl);
-            return;
-        } catch (Exception ignored) {}
-        // Safe fallback 2: Open Files app at directory URI if supported
-        try {
-            Intent tree = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-            tree.putExtra("android.provider.extra.INITIAL_URI", docUri);
-            tree.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(tree);
-            return;
-        } catch (Exception ignored) {}
-        Toast.makeText(this, "Folder: " + dir.getAbsolutePath(), Toast.LENGTH_LONG).show();
+        showFolderDialog(dir, null);
     }
 
-    private void openLocalFile(File f) {
-        if (!f.exists()) {
-            Toast.makeText(this, "File not found: " + f.getName(), Toast.LENGTH_LONG).show();
-            return;
+    private String formatSimpleSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        double kb = bytes / 1024.0;
+        if (kb < 1024) return String.format(java.util.Locale.US, "%.1f KB", kb);
+        double mb = kb / 1024.0;
+        if (mb < 1024) return String.format(java.util.Locale.US, "%.1f MB", mb);
+        return String.format(java.util.Locale.US, "%.2f GB", mb / 1024.0);
+    }
+
+    private void showFolderDialog(File dir, String highlightName) {
+        if (dir == null) {
+            dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropLane");
+        }
+        if (!dir.exists()) dir.mkdirs();
+        final File targetDir = dir;
+
+        String readablePath = targetDir.getAbsolutePath();
+        try {
+            String extPath = Environment.getExternalStorageDirectory().getAbsolutePath();
+            if (readablePath.startsWith(extPath)) {
+                readablePath = "Internal Storage" + readablePath.substring(extPath.length());
+            }
+        } catch (Exception ignored) {}
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(dp(16), dp(8), dp(16), dp(8));
+
+        TextView pathTv = new TextView(this);
+        pathTv.setText(readablePath);
+        pathTv.setTextColor(COL_MUTED);
+        pathTv.setTextSize(11.5f);
+        pathTv.setPadding(dp(4), 0, dp(4), dp(8));
+        container.addView(pathTv);
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+
+        File[] raw = targetDir.listFiles();
+        List<File> files = new ArrayList<>();
+        if (raw != null) {
+            for (File f : raw) {
+                if (f != null && f.isFile()) files.add(f);
+            }
+        }
+        java.util.Collections.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+        if (files.isEmpty()) {
+            TextView emptyTv = new TextView(this);
+            emptyTv.setText("No files in this folder yet.");
+            emptyTv.setTextColor(COL_MUTED);
+            emptyTv.setTextSize(13.5f);
+            emptyTv.setPadding(dp(8), dp(18), dp(8), dp(18));
+            emptyTv.setGravity(Gravity.CENTER);
+            list.addView(emptyTv);
+        } else {
+            for (int idx = 0; idx < files.size(); idx++) {
+                final File file = files.get(idx);
+                boolean isMatch = highlightName != null && highlightName.equalsIgnoreCase(file.getName());
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(10), dp(10), dp(10), dp(10));
+                if (isMatch) {
+                    row.setBackground(roundRect(COL_ACCENT_SOFT, 0, 10));
+                }
+
+                TextView nmTv = new TextView(this);
+                nmTv.setText(file.getName());
+                nmTv.setTextColor(COL_TEXT);
+                nmTv.setTextSize(13.5f);
+                nmTv.setSingleLine(true);
+                nmTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                if (isMatch) nmTv.setTypeface(null, Typeface.BOLD);
+                row.addView(nmTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                TextView szTv = new TextView(this);
+                szTv.setText(formatSimpleSize(file.length()));
+                szTv.setTextColor(COL_MUTED);
+                szTv.setTextSize(11.5f);
+                LinearLayout.LayoutParams szLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                szLp.leftMargin = dp(10);
+                row.addView(szTv, szLp);
+
+                row.setOnClickListener(v -> {
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                    openLocalFile(file);
+                });
+                list.addView(row);
+                if (idx < files.size() - 1) {
+                    list.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+                }
+            }
+        }
+        sv.addView(list);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        svLp.weight = 1f;
+        container.addView(sv, svLp);
+
+        AlertDialog dlg = new AlertDialog.Builder(this)
+            .setTitle("Folder: " + targetDir.getName())
+            .setView(container)
+            .setPositiveButton("System Files", (d, w) -> openInSystemFilesApp(targetDir))
+            .setNeutralButton("Copy Path", (d, w) -> {
+                try {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("DropLane Folder", targetDir.getAbsolutePath()));
+                } catch (Exception ignored) {}
+                Toast.makeText(this, "Path copied", Toast.LENGTH_SHORT).show();
+            })
+            .setNegativeButton("Close", null)
+            .create();
+        dlgRef[0] = dlg;
+        dlg.show();
+    }
+
+    private void openInSystemFilesApp(File dir) {
+        try {
+            Intent dl = new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS);
+            if (dl.resolveActivity(getPackageManager()) != null) {
+                startActivity(dl);
+                return;
+            }
+        } catch (Exception ignored) {}
+        String[] pkgs = {"com.huawei.hidisk", "com.google.android.documentsui", "com.android.documentsui"};
+        for (String pkg : pkgs) {
+            try {
+                Intent li = getPackageManager().getLaunchIntentForPackage(pkg);
+                if (li != null) {
+                    startActivity(li);
+                    return;
+                }
+            } catch (Exception ignored) {}
         }
         try {
-            Uri u = DropLaneFileProvider.uriForFile(f);
-            String mime = resolveMimeType(u, f.getName());
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("DropLane Folder", dir.getAbsolutePath()));
+        } catch (Exception ignored) {}
+        Toast.makeText(this, dir.getAbsolutePath(), Toast.LENGTH_LONG).show();
+    }
+
+    private void openLocalFile(File input) {
+        File f = resolveExistingSavedFile(input);
+        if (f == null || !f.exists()) {
+            String name = input != null ? input.getName() : "file";
+            Toast.makeText(this, "File not found: " + name, Toast.LENGTH_LONG).show();
+            return;
+        }
+        Uri u;
+        try {
+            u = DropLaneFileProvider.uriForFile(f);
+        } catch (Exception e) {
+            Toast.makeText(this, "Cannot access file: " + (e.getMessage() != null ? e.getMessage() : f.getName()), Toast.LENGTH_LONG).show();
+            return;
+        }
+        String mime = resolveMimeType(u, f.getName());
+        if (f.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".apk")) {
+            mime = "application/vnd.android.package-archive";
+        }
+        if (!checkCanInstallApk(mime, f.getName())) return;
+        try {
             Intent i = new Intent(Intent.ACTION_VIEW);
             i.setDataAndType(u, mime);
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             try {
                 i.setClipData(android.content.ClipData.newRawUri("file", u));
             } catch (Exception ignored) {}
             startActivity(i);
         } catch (Exception e) {
             try {
-                Uri u = DropLaneFileProvider.uriForFile(f);
                 Intent chooser = new Intent(Intent.ACTION_VIEW);
                 chooser.setDataAndType(u, "*/*");
-                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(Intent.createChooser(chooser, "Open with").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(Intent.createChooser(chooser, "Open with"));
             } catch (Exception e2) {
-                Toast.makeText(this, "Saved in Downloads/DropLane/" + f.getName(), Toast.LENGTH_LONG).show();
+                String msg = e2.getMessage() != null && !e2.getMessage().isEmpty() ? e2.getMessage() : e.getMessage();
+                Toast.makeText(this, (msg != null && !msg.isEmpty()) ? msg : ("No app can open " + f.getName()), Toast.LENGTH_LONG).show();
             }
         }
     }
@@ -2723,6 +2867,24 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
         if (res != RESULT_OK || data == null) return;
+        if (req >= REQ_SAVE_DIR_BASE && req < REQ_SAVE_DIR_BASE + SAVE_CAT_KEYS.length) {
+            Uri treeUri = data.getData();
+            if (treeUri != null) {
+                String resolved = resolveTreeUriPath(treeUri);
+                if (resolved != null && !resolved.isEmpty()) {
+                    String catKey = SAVE_CAT_KEYS[req - REQ_SAVE_DIR_BASE];
+                    getSharedPreferences("droplane", MODE_PRIVATE).edit()
+                        .putString("save_dir_" + catKey, resolved)
+                        .apply();
+                    Toast.makeText(this, "Saved folder updated", Toast.LENGTH_SHORT).show();
+                    if ("settings".equals(activeTab)) renderSettingsTab();
+                    else renderReceiveTab();
+                } else {
+                    Toast.makeText(this, "Select a folder on Internal Storage", Toast.LENGTH_SHORT).show();
+                }
+            }
+            return;
+        }
         if (req == REQ_CHAT_FILE) {
             Uri u = data.getData();
             DropLaneService s = DropLaneService.getInstance();
@@ -2799,6 +2961,79 @@ public class MainActivity extends Activity {
         });
     }
 
+    private String resolveTreeUriPath(Uri treeUri) {
+        try {
+            String docId = android.provider.DocumentsContract.getTreeDocumentId(treeUri);
+            if (docId != null && docId.startsWith("primary:")) {
+                String rel = docId.substring("primary:".length());
+                File base = Environment.getExternalStorageDirectory();
+                return rel.isEmpty() ? base.getAbsolutePath() : new File(base, rel).getAbsolutePath();
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private void showRoundedConfirmDialog(String titleText, String msgText, Runnable onConfirm) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(roundRect(COL_CARD, COL_BORDER, 18));
+        box.setPadding(dp(20), dp(18), dp(20), dp(16));
+
+        TextView title = new TextView(this);
+        title.setText(titleText);
+        title.setTextColor(COL_TEXT);
+        title.setTextSize(17);
+        title.setTypeface(null, Typeface.BOLD);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tLp.bottomMargin = dp(8);
+        box.addView(title, tLp);
+
+        TextView msg = new TextView(this);
+        msg.setText(msgText);
+        msg.setTextColor(COL_MUTED);
+        msg.setTextSize(14);
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mLp.bottomMargin = dp(16);
+        box.addView(msg, mLp);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.END);
+
+        final AlertDialog dlg = new AlertDialog.Builder(this).setView(box).create();
+
+        TextView cancelBtn = new TextView(this);
+        cancelBtn.setText("Cancel");
+        cancelBtn.setTextColor(COL_MUTED);
+        cancelBtn.setTextSize(13.5f);
+        cancelBtn.setTypeface(null, Typeface.BOLD);
+        cancelBtn.setBackground(roundRect(COL_BG, COL_BORDER, 12));
+        cancelBtn.setPadding(dp(16), dp(9), dp(16), dp(9));
+        cancelBtn.setOnClickListener(v -> dlg.dismiss());
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.rightMargin = dp(8);
+        row.addView(cancelBtn, cLp);
+
+        TextView okBtn = new TextView(this);
+        okBtn.setText("Confirm");
+        okBtn.setTextColor(Color.WHITE);
+        okBtn.setTextSize(13.5f);
+        okBtn.setTypeface(null, Typeface.BOLD);
+        okBtn.setBackground(roundRect(COL_WARN, 0, 12));
+        okBtn.setPadding(dp(18), dp(9), dp(18), dp(9));
+        okBtn.setOnClickListener(v -> {
+            dlg.dismiss();
+            onConfirm.run();
+        });
+        row.addView(okBtn);
+        box.addView(row);
+
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawable(roundRect(Color.TRANSPARENT, 0, 18));
+        }
+        dlg.show();
+    }
+
     private void showPowerDialog() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -2847,7 +3082,7 @@ public class MainActivity extends Activity {
             for (int i = 0; i < groups[g].length; i++) {
                 final String lblTxt = groups[g][i][0];
                 final String actKey = groups[g][i][1];
-                final boolean needsConfirm = "shutdown_now".equals(actKey) || "restart_now".equals(actKey);
+                final boolean needsConfirm = "shutdown_now".equals(actKey) || "restart_now".equals(actKey) || "hibernate".equals(actKey);
                 Button b = new Button(this);
                 b.setText(lblTxt);
                 b.setAllCaps(false);
@@ -2874,12 +3109,7 @@ public class MainActivity extends Activity {
                         if (dlgRef[0] != null) dlgRef[0].dismiss();
                     };
                     if (needsConfirm) {
-                        new AlertDialog.Builder(this)
-                            .setTitle("Confirm action")
-                            .setMessage("Run \"" + lblTxt + "\" on your PC?")
-                            .setNegativeButton("Cancel", null)
-                            .setPositiveButton("Yes", (dd, ww) -> runAct.run())
-                            .show();
+                        showRoundedConfirmDialog("Are you sure?", "Run \"" + lblTxt + "\" on your PC?", runAct);
                     } else {
                         runAct.run();
                     }
@@ -2985,10 +3215,12 @@ public class MainActivity extends Activity {
         schedBtn.setOnClickListener(v -> {
             int val = 15;
             try { val = Integer.parseInt(minsEd.getText().toString().trim()); } catch (Exception ignored) {}
-            val = Math.max(1, Math.min(360, val));
-            DropLaneService s = DropLaneService.getInstance();
-            if (s != null) s.sendPowerAction("schedule_shutdown", val);
-            dlg.dismiss();
+            final int fVal = Math.max(1, Math.min(360, val));
+            showRoundedConfirmDialog("Are you sure?", "Schedule PC shutdown in " + fVal + " minute(s)?", () -> {
+                DropLaneService s = DropLaneService.getInstance();
+                if (s != null) s.sendPowerAction("schedule_shutdown", fVal);
+                dlg.dismiss();
+            });
         });
         schedRestartBtn.setOnClickListener(v -> {
             int val = 15;
@@ -3104,21 +3336,74 @@ public class MainActivity extends Activity {
     }
 
     private void showQuickTextDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(roundRect(COL_CARD, COL_BORDER, 18));
+        box.setPadding(dp(20), dp(18), dp(20), dp(16));
+
+        TextView title = new TextView(this);
+        title.setText("Send Text");
+        title.setTextColor(COL_TEXT);
+        title.setTextSize(17);
+        title.setTypeface(null, Typeface.BOLD);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tLp.bottomMargin = dp(12);
+        box.addView(title, tLp);
+
         final EditText ed = new EditText(this);
         ed.setHint("Text or link for PC...");
+        ed.setHintTextColor(COL_MUTED);
+        ed.setTextColor(COL_TEXT);
+        ed.setTextSize(14);
         ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         ed.setMinLines(3);
         ed.setMaxLines(8);
         ed.setGravity(Gravity.TOP | Gravity.START);
-        new AlertDialog.Builder(this)
-            .setTitle("Send Text")
-            .setView(ed)
-            .setPositiveButton("Send", (d, w) -> {
-                DropLaneService s = DropLaneService.getInstance();
-                if (s != null) s.sendChatMessage(ed.getText().toString());
-            })
-            .setNegativeButton("Cancel", null)
-            .show();
+        ed.setBackground(roundRect(COL_BG, COL_BORDER, 12));
+        ed.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams edLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        edLp.bottomMargin = dp(14);
+        box.addView(ed, edLp);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.END);
+
+        final AlertDialog dlg = new AlertDialog.Builder(this)
+            .setView(box)
+            .create();
+
+        TextView cancelBtn = new TextView(this);
+        cancelBtn.setText("Cancel");
+        cancelBtn.setTextColor(COL_MUTED);
+        cancelBtn.setTextSize(13.5f);
+        cancelBtn.setTypeface(null, Typeface.BOLD);
+        cancelBtn.setBackground(roundRect(COL_BG, COL_BORDER, 12));
+        cancelBtn.setPadding(dp(16), dp(9), dp(16), dp(9));
+        cancelBtn.setOnClickListener(v -> dlg.dismiss());
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.rightMargin = dp(8);
+        btnRow.addView(cancelBtn, cLp);
+
+        TextView sendBtn = new TextView(this);
+        sendBtn.setText("Send");
+        sendBtn.setTextColor(Color.WHITE);
+        sendBtn.setTextSize(13.5f);
+        sendBtn.setTypeface(null, Typeface.BOLD);
+        sendBtn.setBackground(roundRect(COL_ACCENT, 0, 12));
+        sendBtn.setPadding(dp(20), dp(9), dp(20), dp(9));
+        sendBtn.setOnClickListener(v -> {
+            DropLaneService s = DropLaneService.getInstance();
+            if (s != null) s.sendChatMessage(ed.getText().toString());
+            dlg.dismiss();
+        });
+        btnRow.addView(sendBtn);
+        box.addView(btnRow);
+
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawable(roundRect(Color.TRANSPARENT, 0, 18));
+        }
+        dlg.show();
     }
 
     private void pasteToPc() {

@@ -202,8 +202,11 @@ fn main() {
         }),
     );
 
-    // System tray removed per user preference: closing window hides cleanly to background
-    let mut tray_opt: Option<tray_icon::TrayIcon> = None;
+    let mut tray_opt: Option<tray_icon::TrayIcon> = if app_state.lock().unwrap().config.show_tray_icon {
+        create_tray_icon()
+    } else {
+        None
+    };
 
     let proxy_menu = proxy.clone();
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
@@ -226,43 +229,59 @@ fn main() {
         }
     }));
 
+    let initial_visible = !args.start_in_tray || !args.paths.is_empty();
     let mut wb = WindowBuilder::new()
         .with_title("DropLane")
         .with_inner_size(LogicalSize::new(880.0, 620.0))
         .with_min_inner_size(LogicalSize::new(660.0, 480.0))
-        .with_visible(!args.start_in_tray || !args.paths.is_empty());
+        .with_visible(initial_visible);
 
     if let Some(icon) = load_window_icon() {
         wb = wb.with_window_icon(Some(icon));
     }
 
     let window = wb.build(&event_loop).unwrap();
+    let mut window_visible = initial_visible;
+    win::set_window_active(initial_visible);
 
     let mut wv_data_dir = win::app_data_dir();
     wv_data_dir.push("webview2");
     let _ = std::fs::create_dir_all(&wv_data_dir);
     let mut web_context = WebContext::new(Some(wv_data_dir));
 
-    let proxy_drop = proxy.clone();
     let host_url = format!("http://127.0.0.1:{port}/?host=1");
-    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_url(&host_url)
-        .with_default_context_menus(false)
-        .with_drag_drop_handler(move |event| {
-            if let wry::DragDropEvent::Drop { paths, .. } = event {
-                let list: Vec<String> = paths
-                    .into_iter()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .collect();
-                if !list.is_empty() {
-                    let _ = proxy_drop.send_event(UserEvent::DroppedPaths(list));
+    fn build_webview(
+        window: &tao::window::Window,
+        web_context: &mut WebContext,
+        host_url: &str,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) -> wry::WebView {
+        let proxy_drop = proxy.clone();
+        WebViewBuilder::new_with_web_context(web_context)
+            .with_url(host_url)
+            .with_default_context_menus(false)
+            .with_drag_drop_handler(move |event| {
+                if let wry::DragDropEvent::Drop { paths, .. } = event {
+                    let list: Vec<String> = paths
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect();
+                    if !list.is_empty() {
+                        let _ = proxy_drop.send_event(UserEvent::DroppedPaths(list));
+                    }
                 }
-            }
-            true
-        })
-        .with_additional_browser_args("--disable-background-networking --disable-default-apps --disable-sync --disable-extensions --renderer-process-limit=1 --js-flags=--max-old-space-size=48")
-        .build(&window)
-        .expect("Failed building WebView2 window");
+                true
+            })
+            .with_additional_browser_args("--disable-background-networking --disable-default-apps --disable-sync --disable-extensions --renderer-process-limit=1 --js-flags=--max-old-space-size=48")
+            .build(window)
+            .expect("Failed building WebView2 window")
+    }
+
+    let mut webview_opt: Option<wry::WebView> = if initial_visible {
+        Some(build_webview(&window, &mut web_context, &host_url, &proxy))
+    } else {
+        None
+    };
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -272,14 +291,22 @@ fn main() {
                 window.set_visible(true);
                 window.set_minimized(false);
                 window.set_focus();
-                let _ = webview.set_memory_usage_level(MemoryUsageLevel::Normal);
+                window_visible = true;
+                win::set_window_active(true);
+                if let Some(wv) = webview_opt.as_ref() {
+                    let _ = wv.set_memory_usage_level(MemoryUsageLevel::Normal);
+                } else {
+                    webview_opt = Some(build_webview(&window, &mut web_context, &host_url, &proxy));
+                }
             }
             Event::UserEvent(UserEvent::DroppedPaths(paths)) => {
                 let mut st = app_state.lock().unwrap();
                 st.add_paths_to_selection(&paths);
                 let sel = st.selection.clone();
                 st.emit_sse("selection_updated", serde_json::json!({ "selection": sel }));
-                let _ = webview.evaluate_script("window.__switchTab && window.__switchTab('send');");
+                if let Some(wv) = webview_opt.as_ref() {
+                    let _ = wv.evaluate_script("window.__switchTab && window.__switchTab('send');");
+                }
             }
             Event::UserEvent(UserEvent::ExternalActivate(p)) => {
                 if !p.paths.is_empty() {
@@ -291,13 +318,23 @@ fn main() {
                     }
                     let sel = st.selection.clone();
                     st.emit_sse("selection_updated", serde_json::json!({ "selection": sel }));
-                    let _ = webview.evaluate_script("window.__switchTab && window.__switchTab('send');");
+                    if let Some(wv) = webview_opt.as_ref() {
+                        let _ = wv.evaluate_script("window.__switchTab && window.__switchTab('send');");
+                    } else {
+                        st.active_tab_hint = Some("send".to_string());
+                    }
                 }
                 if p.show_window || (!p.paths.is_empty() && p.target_device_id.is_none()) {
                     window.set_visible(true);
                     window.set_minimized(false);
                     window.set_focus();
-                    let _ = webview.set_memory_usage_level(MemoryUsageLevel::Normal);
+                    window_visible = true;
+                    win::set_window_active(true);
+                    if let Some(wv) = webview_opt.as_ref() {
+                        let _ = wv.set_memory_usage_level(MemoryUsageLevel::Normal);
+                    } else {
+                        webview_opt = Some(build_webview(&window, &mut web_context, &host_url, &proxy));
+                    }
                 }
             }
             Event::UserEvent(UserEvent::TrayMenu(id)) => match id.as_str() {
@@ -305,23 +342,18 @@ fn main() {
                     window.set_visible(true);
                     window.set_minimized(false);
                     window.set_focus();
-                    let _ = webview.set_memory_usage_level(MemoryUsageLevel::Normal);
+                    window_visible = true;
+                    win::set_window_active(true);
+                    if let Some(wv) = webview_opt.as_ref() {
+                        let _ = wv.set_memory_usage_level(MemoryUsageLevel::Normal);
+                    } else {
+                        webview_opt = Some(build_webview(&window, &mut web_context, &host_url, &proxy));
+                    }
                 }
                 "copy" => {
                     let ip = win::detect_primary_lan_ip();
                     let link = format!("http://{ip}:{port}");
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        let _ = std::process::Command::new("powershell")
-                            .args([
-                                "-NoProfile",
-                                "-Command",
-                                &format!("Set-Clipboard -Value '{link}'"),
-                            ])
-                            .creation_flags(0x0800_0000)
-                            .spawn();
-                    }
+                    win::write_pc_clipboard_text(&link);
                 }
                 "folder" => {
                     let dir = app_state.lock().unwrap().config.save_dir.clone();
@@ -355,18 +387,23 @@ fn main() {
                 ..
             } => {
                 window.set_visible(false);
-                let _ = webview.set_memory_usage_level(MemoryUsageLevel::Low);
+                window_visible = false;
+                win::set_window_active(false);
+                webview_opt = None;
             }
             Event::WindowEvent {
                 event: WindowEvent::Focused(focused),
                 ..
             } => {
-                let lvl = if focused {
-                    MemoryUsageLevel::Normal
-                } else {
-                    MemoryUsageLevel::Low
-                };
-                let _ = webview.set_memory_usage_level(lvl);
+                win::set_window_active(focused && window_visible);
+                if let Some(wv) = webview_opt.as_ref() {
+                    let lvl = if focused {
+                        MemoryUsageLevel::Normal
+                    } else {
+                        MemoryUsageLevel::Low
+                    };
+                    let _ = wv.set_memory_usage_level(lvl);
+                }
             }
             Event::LoopDestroyed => {
                 tunnel::stop_tunnel(None);

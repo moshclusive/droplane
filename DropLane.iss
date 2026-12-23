@@ -1,6 +1,6 @@
 ; DropLane Inno Setup 6 Installer Script
 #define MyAppName "DropLane"
-#define MyAppVersion "4.8.0"
+#define MyAppVersion "4.9.0"
 #define MyAppPublisher "Moshclusive"
 #define MyAppExeName "DropLane.exe"
 

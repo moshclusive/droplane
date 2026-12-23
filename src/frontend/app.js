@@ -24,6 +24,8 @@
   let qrApkMode = false;
   let pfDev = null;
   let pfDir = "";
+  let pfSortMode = "name";
+  let pfViewMode = "list";
   const phoneQueue = [];
   let transferSession = null;
   let uploadWorkerBusy = false;
@@ -189,6 +191,11 @@
       btn.innerHTML = dark
         ? `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>`
         : `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+    }
+    const quickBtn = document.getElementById("btn-quick-theme");
+    if (quickBtn) {
+      quickBtn.textContent = dark ? "Light Mode" : "Dark Mode";
+      quickBtn.title = dark ? "Switch to light theme" : "Switch to dark theme";
     }
   }
 
@@ -499,7 +506,7 @@
         </div>
         <div class="device-actions">
           <button type="button" class="btn-pill ${dev.camera_sync ? "btn-cam-on" : "btn-cam-off"} btn-xs btn-cam-dev" title="Automatically transfer new camera photos from this phone to PC">${dev.camera_sync ? "● Cam Sync" : "○ Cam Sync"}</button>
-          ${dev.online && dev.phone_port > 0 ? `<button type="button" class="btn-pill btn-soft btn-xs btn-browse-dev" title="Browse phone memory"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Storage</button>` : ""}
+          ${dev.online && dev.phone_port > 0 ? `<button type="button" class="btn-pill btn-soft btn-xs btn-browse-dev" title="Browse phone files"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Browse Files</button>` : ""}
           <button type="button" class="btn-pill btn-primary btn-send-dev" ${!hasSel ? "disabled" : ""}>${dev.online ? "Send" : "Queue"}</button>
           <button type="button" class="chat-more-btn btn-dev-more" title="More device options" aria-label="More device options">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
@@ -1173,7 +1180,7 @@
         nm.textContent = c.media_name || c.text || "File";
         const hint = document.createElement("div");
         hint.className = "chat-file-sub";
-        hint.textContent = "Tap to open";
+        hint.textContent = isHostMode ? "Click to open" : "Tap to open";
         meta.appendChild(nm);
         meta.appendChild(hint);
         card.appendChild(iconBox);
@@ -1546,7 +1553,10 @@
     if (batt && batt.level !== null && batt.level !== undefined) {
       const lvl = Number(batt.level);
       const chg = !!batt.charging;
-      pill.textContent = `${chg ? "⚡" : "🔋"} ${lvl}%`;
+      const icoSvg = chg
+        ? `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-right:3px;"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`
+        : `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:3px;"><rect x="2" y="7" width="18" height="10" rx="2"/><line x1="22" y1="10" x2="22" y2="14"/></svg>`;
+      pill.innerHTML = `${icoSvg}${lvl}%`;
       pill.classList.toggle("low-batt", lvl <= 30 && !chg);
       pill.hidden = false;
     } else {
@@ -1556,7 +1566,9 @@
 
   function renderSettings() {
     if (!info) return;
-    document.getElementById("set-device-name").value = info.device_name || "";
+    const rawDevName = (info.device_name || "").trim();
+    const hasEmoji = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(rawDevName);
+    document.getElementById("set-device-name").value = (!rawDevName || hasEmoji) ? (info.hostname || "PC") : rawDevName;
     document.getElementById("set-save-dir").textContent = info.save_dir || "";
     const selRec = document.getElementById("set-recent-folders");
     const recs = info.recent_folders || [];
@@ -2529,8 +2541,13 @@
     showToast("Copied");
   });
 
-  document.getElementById("btn-open-save-dir")?.addEventListener("click", () => {
-    api("/api/open-save-dir", { method: "POST" });
+  document.getElementById("btn-open-save-dir")?.addEventListener("click", async () => {
+    try {
+      const r = await api("/api/open-save-dir", { method: "POST" });
+      if (r && r.ok === false) showToast(r.error || "Could not open folder");
+    } catch (err) {
+      showToast(err?.message || "Could not open folder");
+    }
   });
 
   document.getElementById("btn-recv-pause")?.addEventListener("click", async () => {
@@ -2555,6 +2572,7 @@
     if (!el) return;
     el.style.height = "auto";
     el.style.height = Math.min(150, Math.max(38, el.scrollHeight)) + "px";
+    el.style.overflowY = el.scrollHeight > 150 ? "auto" : "hidden";
   }
   const clipInpEl = document.getElementById("clip-input");
   clipInpEl?.addEventListener("input", () => autoResizeChatInput(clipInpEl));
@@ -2607,26 +2625,26 @@
       return;
     }
     try {
-      await api("/api/open-file", {
+      const r = await api("/api/open-file", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: lastReceivedPath, reveal: false }),
       });
+      if (r && r.ok === false) showToast(r.error || "Could not open file");
     } catch (err) {
       showToast(err?.message || "Could not open file");
     }
   });
   document.getElementById("btn-session-folder")?.addEventListener("click", async () => {
     try {
-      if (lastReceivedPath) {
-        await api("/api/open-file", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ path: lastReceivedPath, reveal: true }),
-        });
-      } else {
-        await api("/api/open-save-dir", { method: "POST" });
-      }
+      const r = lastReceivedPath
+        ? await api("/api/open-file", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: lastReceivedPath, reveal: true }),
+          })
+        : await api("/api/open-save-dir", { method: "POST" });
+      if (r && r.ok === false) showToast(r.error || "Could not open folder");
     } catch (err) {
       showToast(err?.message || "Could not open folder");
     }
@@ -2638,11 +2656,12 @@
       return;
     }
     try {
-      await api("/api/open-file", {
+      const r = await api("/api/open-file", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: lastReceivedPath, reveal: false }),
       });
+      if (r && r.ok === false) showToast(r.error || "Could not open file");
     } catch (err) {
       showToast(err?.message || "Could not open file");
     }
@@ -2650,15 +2669,14 @@
   document.getElementById("btn-recv-modal-folder")?.addEventListener("click", async () => {
     document.getElementById("recv-done-modal").hidden = true;
     try {
-      if (lastReceivedPath) {
-        await api("/api/open-file", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ path: lastReceivedPath, reveal: true }),
-        });
-      } else {
-        await api("/api/open-save-dir", { method: "POST" });
-      }
+      const r = lastReceivedPath
+        ? await api("/api/open-file", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: lastReceivedPath, reveal: true }),
+          })
+        : await api("/api/open-save-dir", { method: "POST" });
+      if (r && r.ok === false) showToast(r.error || "Could not open folder");
     } catch (err) {
       showToast(err?.message || "Could not open folder");
     }
@@ -2917,12 +2935,14 @@
     const r = await api("/api/firewall/allow", { method: "POST" });
     showToast(r.ok ? "Firewall allowed" : "Cancelled");
   });
-  document.getElementById("btn-toggle-theme")?.addEventListener("click", () => {
+  function toggleTheme() {
     const next = document.documentElement.classList.contains("dark") ? "light" : "dark";
     applyTheme(next);
     if (info) info.theme = next;
     api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ theme: next }) });
-  });
+  }
+  document.getElementById("btn-toggle-theme")?.addEventListener("click", toggleTheme);
+  document.getElementById("btn-quick-theme")?.addEventListener("click", toggleTheme);
 
   // Native <label for> triggers phone file/photo/camera/folder inputs reliably across mobile browsers
   document.getElementById("phone-file-input")?.addEventListener("change", (e) => { enqueuePhoneFiles(e.target.files); e.target.value = ""; });
@@ -3050,6 +3070,9 @@
     parts.pop();
     openPhoneExplorer(pfDev, parts.join("/"));
   });
+  document.getElementById("btn-pf-refresh")?.addEventListener("click", () => {
+    if (pfDev) openPhoneExplorer(pfDev, pfDir);
+  });
   document.getElementById("btn-qr-apk")?.addEventListener("click", async () => {
     qrApkMode = !qrApkMode;
     const btn = document.getElementById("btn-qr-apk");
@@ -3092,12 +3115,13 @@
     const copyBtn = document.getElementById("pf-btn-copy-sel");
     const selAllBtn = document.getElementById("pf-btn-sel-all");
     if (!bar) return;
-    bar.hidden = !pfSelectMode;
     const n = pfSelectedPaths.size;
+    pfSelectMode = n > 0;
+    bar.hidden = n === 0;
     if (countEl) countEl.textContent = `${n} selected`;
     if (copyBtn) {
       copyBtn.disabled = n === 0;
-      copyBtn.textContent = n > 1 ? `Copy ${n} Files` : "Copy Selected";
+      copyBtn.textContent = n > 1 ? `Copy to PC (${n})` : "Copy to PC";
     }
     const visibleFiles = getFilteredPfItems().filter((it) => !it.is_dir);
     if (selAllBtn) {
@@ -3106,17 +3130,73 @@
     }
   }
 
+  function pfPlaceholderSvg(ext, isDir) {
+    if (isDir) return fileTypeSvg(ext, true);
+    if (VIDEO_EXTS.has(ext)) {
+      return `<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" style="color:var(--text-muted);opacity:0.85;"><rect x="2" y="5" width="15" height="14" rx="2"/><polygon points="22 7 17 12 22 17 22 7"/></svg>`;
+    }
+    if (ext === "srt" || ext === "vtt" || TEXT_EXTS.has(ext) || ext === "pdf" || ext === "doc" || ext === "docx") {
+      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" style="color:var(--text-muted);opacity:0.85;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>`;
+    }
+    if (ext === "apk") {
+      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" style="color:var(--text-muted);opacity:0.85;"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 12h6M12 9v6"/></svg>`;
+    }
+    return fileTypeSvg(ext, false);
+  }
+
+  function applyPfRowSelectedDom(row, selected) {
+    row.classList.toggle("selected", selected);
+    row.classList.toggle("is-selected", selected);
+    const chk = row.querySelector(".pf-check");
+    if (chk) chk.textContent = selected ? "✓" : "";
+  }
+
+  function togglePfRowSelection(row, relPath, forceVal) {
+    const next = typeof forceVal === "boolean" ? forceVal : !pfSelectedPaths.has(relPath);
+    if (next) pfSelectedPaths.add(relPath);
+    else pfSelectedPaths.delete(relPath);
+    applyPfRowSelectedDom(row, next);
+    updatePfSelectBar();
+  }
+
+  function updatePfViewToggleIcon() {
+    const btn = document.getElementById("pf-view-toggle");
+    if (!btn) return;
+    if (pfViewMode === "grid") {
+      btn.title = "Switch to List view";
+      btn.innerHTML = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>`;
+    } else {
+      btn.title = "Switch to Grid view";
+      btn.innerHTML = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>`;
+    }
+  }
+
   function exitPfSelectMode() {
     pfSelectMode = false;
     pfSelectedPaths.clear();
+    document.querySelectorAll("#pf-list .pf-row").forEach((r) => applyPfRowSelectedDom(r, false));
     updatePfSelectBar();
-    if (pfDev) renderPfListItems(pfDev);
   }
 
   function getFilteredPfItems() {
     const searchEl = document.getElementById("pf-search");
     const q = (searchEl?.value || "").trim().toLowerCase();
-    return q ? pfAllItems.filter((it) => (it.name || "").toLowerCase().includes(q)) : pfAllItems;
+    const arr = (q ? pfAllItems.filter((it) => (it.name || "").toLowerCase().includes(q)) : pfAllItems).slice();
+    arr.sort((a, b) => {
+      const dirDiff = (!!b.is_dir) - (!!a.is_dir);
+      if (dirDiff !== 0) return dirDiff;
+      const nameCmp = (a.name || "").localeCompare(b.name || "");
+      if (pfSortMode === "newest") {
+        const tmDiff = Number(b.mtime || b.modified || b.last_modified || 0) - Number(a.mtime || a.modified || a.last_modified || 0);
+        return tmDiff || nameCmp;
+      }
+      if (pfSortMode === "largest") {
+        const szDiff = Number(b.size || 0) - Number(a.size || 0);
+        return szDiff || nameCmp;
+      }
+      return nameCmp;
+    });
+    return arr;
   }
 
   document.getElementById("pf-btn-sel-all")?.addEventListener("click", () => {
@@ -3127,8 +3207,10 @@
     } else {
       visibleFiles.forEach((it) => pfSelectedPaths.add(it.rel_path));
     }
+    document.querySelectorAll("#pf-list .pf-row[data-rel-path]").forEach((r) => {
+      applyPfRowSelectedDom(r, pfSelectedPaths.has(r.dataset.relPath));
+    });
     updatePfSelectBar();
-    if (pfDev) renderPfListItems(pfDev);
   });
 
   document.getElementById("pf-btn-cancel-sel")?.addEventListener("click", () => {
@@ -3266,15 +3348,14 @@
   document.getElementById("gx-btn-open-folder")?.addEventListener("click", async () => {
     const targetPath = currentGlobalXfer?.saved_path || lastReceivedPath;
     try {
-      if (targetPath) {
-        await api("/api/open-file", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ path: targetPath, reveal: true }),
-        });
-      } else {
-        await api("/api/open-save-dir", { method: "POST" });
-      }
+      const r = targetPath
+        ? await api("/api/open-file", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: targetPath, reveal: true }),
+          })
+        : await api("/api/open-save-dir", { method: "POST" });
+      if (r && r.ok === false) showToast(r.error || "Could not open folder");
     } catch (err) {
       showToast(err?.message || "Could not open folder");
     }
@@ -3400,38 +3481,50 @@
   function renderPfListItems(dev) {
     const list = document.getElementById("pf-list");
     const countEl = document.getElementById("pf-count");
+    if (!list) return;
+    const prevScroll = list.scrollTop;
+    list.classList.toggle("pf-grid", pfViewMode === "grid");
     const filtered = getFilteredPfItems();
     if (countEl) countEl.textContent = `${filtered.length} item${filtered.length === 1 ? "" : "s"}`;
     if (!filtered.length) {
-      list.innerHTML = `<div class="card-meta" style="text-align:center;padding:24px;">${pfAllItems.length ? "No matching items" : "Empty folder"}</div>`;
+      list.innerHTML = `<div class="card-meta" style="text-align:center;padding:24px;grid-column:1/-1;">${pfAllItems.length ? "No matching items" : "Empty folder"}</div>`;
       return;
     }
     list.innerHTML = "";
     for (const it of filtered) {
       const isSelected = !it.is_dir && pfSelectedPaths.has(it.rel_path);
       const row = document.createElement("div");
-      row.className = "pf-row" + (isSelected ? " selected" : "");
+      row.className = "pf-row" + (isSelected ? " selected is-selected" : "");
+      if (!it.is_dir) row.dataset.relPath = it.rel_path;
       const ext = extOf(it.name, !!it.is_dir);
       const main = document.createElement("div");
       main.className = "pf-row-main";
 
-      if (pfSelectMode && !it.is_dir) {
+      if (!it.is_dir) {
         const chk = document.createElement("span");
         chk.className = "pf-check";
         chk.textContent = isSelected ? "✓" : "";
+        chk.title = "Select file";
+        chk.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          togglePfRowSelection(row, it.rel_path);
+        });
         main.appendChild(chk);
       }
 
       const ico = document.createElement("div");
       ico.className = "pf-ico";
-      if (!it.is_dir && IMAGE_EXTS.has(ext)) {
+      if (!it.is_dir && (IMAGE_EXTS.has(ext) || (pfViewMode === "grid" && VIDEO_EXTS.has(ext)))) {
         const img = document.createElement("img");
         img.src = withToken(`/api/phone/thumb?dev=${encodeURIComponent(dev.id)}&path=${encodeURIComponent(it.rel_path)}`);
         img.loading = "lazy";
         img.alt = "";
+        const showFallback = () => { ico.innerHTML = pfPlaceholderSvg(ext, false); };
+        img.onerror = showFallback;
+        img.onload = () => { if (!img.naturalWidth) showFallback(); };
         ico.appendChild(img);
       } else {
-        ico.innerHTML = fileTypeSvg(ext, !!it.is_dir);
+        ico.innerHTML = pfPlaceholderSvg(ext, !!it.is_dir);
       }
       const nameEl = document.createElement("span");
       nameEl.className = "pf-name";
@@ -3450,10 +3543,7 @@
       let lpFired = false;
       const enterSelect = () => {
         if (it.is_dir) return;
-        pfSelectMode = true;
-        pfSelectedPaths.add(it.rel_path);
-        updatePfSelectBar();
-        renderPfListItems(dev);
+        togglePfRowSelection(row, it.rel_path, true);
       };
       if (!it.is_dir) {
         row.addEventListener("pointerdown", (ev) => {
@@ -3478,11 +3568,7 @@
       main.addEventListener("click", () => {
         if (lpFired) { lpFired = false; return; }
         if (pfSelectMode && !it.is_dir) {
-          if (pfSelectedPaths.has(it.rel_path)) pfSelectedPaths.delete(it.rel_path);
-          else pfSelectedPaths.add(it.rel_path);
-          if (pfSelectedPaths.size === 0) pfSelectMode = false;
-          updatePfSelectBar();
-          renderPfListItems(dev);
+          togglePfRowSelection(row, it.rel_path);
           return;
         }
         if (it.is_dir) {
@@ -3493,19 +3579,36 @@
         openPreviewModal(it.name, ext, fileUrl);
       });
 
+      if (it.is_dir) {
+        row.classList.add("pf-row-dir");
+        row.addEventListener("click", (ev) => {
+          if (ev.target === main || main.contains(ev.target)) return;
+          openPhoneExplorer(dev, it.rel_path);
+        });
+        row.appendChild(main);
+        const chev = document.createElement("span");
+        chev.className = "pf-dir-chev";
+        chev.setAttribute("aria-hidden", "true");
+        chev.textContent = "›";
+        row.appendChild(chev);
+        list.appendChild(row);
+        continue;
+      }
+
       const act = document.createElement("button");
       act.type = "button";
-      act.className = (it.is_dir ? "btn-pill btn-soft" : "btn-pill btn-primary") + " pf-act-btn";
-      act.textContent = it.is_dir ? "Open" : "Copy";
-      if (pfSelectMode && !it.is_dir) act.hidden = true;
+      const isGrid = pfViewMode === "grid";
+      act.className = (isGrid ? "pf-grid-copy-btn" : "btn-pill btn-primary") + " pf-act-btn";
+      act.title = "Copy to PC";
+      if (isGrid) {
+        act.innerHTML = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
+      } else {
+        act.textContent = "Copy";
+      }
       act.addEventListener("click", async (ev) => {
         ev.stopPropagation();
-        if (it.is_dir) {
-          openPhoneExplorer(dev, it.rel_path);
-          return;
-        }
         act.disabled = true;
-        act.textContent = "Folder...";
+        if (!isGrid) act.textContent = "Folder...";
         let destDir = "";
         try {
           const pick = await api("/api/phone/pick-dest", { method: "POST" });
@@ -3559,25 +3662,82 @@
         } finally {
           activePhonePullButtons.delete(jobId);
           act.disabled = false;
-          act.textContent = "Copy";
+          if (isGrid) {
+            act.innerHTML = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
+          } else {
+            act.textContent = "Copy";
+          }
         }
       });
       row.appendChild(main);
       row.appendChild(act);
       list.appendChild(row);
     }
+    list.scrollTop = prevScroll;
   }
 
   document.getElementById("pf-search")?.addEventListener("input", () => {
     if (pfDev) renderPfListItems(pfDev);
   });
+  document.getElementById("pf-sort")?.addEventListener("change", (e) => {
+    pfSortMode = e.target.value || "name";
+    if (pfDev) renderPfListItems(pfDev);
+  });
+  document.getElementById("pf-view-toggle")?.addEventListener("click", () => {
+    pfViewMode = pfViewMode === "grid" ? "list" : "grid";
+    updatePfViewToggleIcon();
+    if (pfDev) renderPfListItems(pfDev);
+  });
+  document.querySelectorAll("#pf-quick-chips .pf-qchip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      if (!pfDev) return;
+      const targetPath = chip.getAttribute("data-pf-path") || "";
+      const fallbackPath = chip.getAttribute("data-pf-fallback") || "";
+      openPhoneExplorer(pfDev, targetPath, fallbackPath);
+    });
+  });
+  document.addEventListener("keydown", (e) => {
+    const modal = document.getElementById("phone-files-modal");
+    if (!modal || modal.hidden) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      modal.hidden = true;
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      const s = document.getElementById("pf-search");
+      s?.focus();
+      s?.select();
+      return;
+    }
+    if (e.key === "Backspace") {
+      const tag = (document.activeElement?.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (pfDev && pfDir) {
+        e.preventDefault();
+        const parts = (pfDir || "").split("/").filter(Boolean);
+        parts.pop();
+        openPhoneExplorer(pfDev, parts.join("/"));
+      }
+    }
+  });
 
-  async function openPhoneExplorer(dev, dir = "") {
+  function updatePfQuickChips(dir) {
+    document.querySelectorAll("#pf-quick-chips .pf-qchip").forEach((chip) => {
+      const p = chip.getAttribute("data-pf-path") || "";
+      const fb = chip.getAttribute("data-pf-fallback") || "";
+      chip.classList.toggle("active", dir === p || (!!fb && dir === fb));
+    });
+  }
+
+  async function openPhoneExplorer(dev, dir = "", fallbackDir = "") {
     pfDev = dev;
     pfDir = dir;
     pfSelectMode = false;
     pfSelectedPaths.clear();
     updatePfSelectBar();
+    updatePfQuickChips(dir);
     const modal = document.getElementById("phone-files-modal");
     const list = document.getElementById("pf-list");
     const searchEl = document.getElementById("pf-search");
@@ -3586,16 +3746,21 @@
     document.getElementById("pf-title").textContent = `${dev.name} • Storage`;
     renderPfBreadcrumbs(dev, dir);
     document.getElementById("btn-pf-up").hidden = !dir;
-    list.innerHTML = `<div class="card-meta" style="text-align:center;padding:24px;">Loading...</div>`;
+    list.innerHTML = `<div class="card-meta" style="text-align:center;padding:24px;grid-column:1/-1;">Loading...</div>`;
     modal.hidden = false;
     try {
       const res = await api(`/api/phone/files?dev=${encodeURIComponent(dev.id)}&path=${encodeURIComponent(dir)}`);
       const items = res.items || [];
-      items.sort((a, b) => (!!b.is_dir - !!a.is_dir) || (a.name || "").localeCompare(b.name || ""));
+      if (!items.length && fallbackDir) {
+        return openPhoneExplorer(dev, fallbackDir, "");
+      }
       pfAllItems = items;
       renderPfListItems(dev);
     } catch (err) {
-      list.innerHTML = `<div class="err-text" style="text-align:center;padding:24px;">${err.message}</div>`;
+      if (fallbackDir) {
+        return openPhoneExplorer(dev, fallbackDir, "");
+      }
+      list.innerHTML = `<div class="err-text" style="text-align:center;padding:24px;grid-column:1/-1;">${err.message}</div>`;
     }
   }
 
@@ -4094,6 +4259,60 @@
     if (info) info.folder_rules = preset;
     renderFolderRules();
     showToast("Smart sorting presets applied");
+  });
+
+  document.getElementById("btn-contacts-export")?.addEventListener("click", async () => {
+    try {
+      const res = await fetch(withToken("/api/phone/contacts/export"));
+      if (!res.ok) {
+        let msg = `Export failed (${res.status})`;
+        try { const j = await res.json(); if (j?.error) msg = j.error; } catch {}
+        showToast(msg);
+        return;
+      }
+      const blob = await res.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "contacts_backup.csv";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      showToast("Contacts exported: contacts_backup.csv");
+    } catch (e) {
+      showToast(e?.message || "Export failed");
+    }
+  });
+  document.getElementById("btn-contacts-import")?.addEventListener("click", () => {
+    document.getElementById("contacts-import-file")?.click();
+  });
+  document.getElementById("contacts-import-file")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const csvText = await file.text();
+      const res = await fetch(withToken("/api/phone/contacts/import"), {
+        method: "POST",
+        headers: { "Content-Type": "text/csv; charset=utf-8" },
+        body: csvText,
+      });
+      if (!res.ok) {
+        let msg = `Import failed (${res.status})`;
+        try { const j = await res.json(); if (j?.error) msg = j.error; } catch {}
+        showToast(msg);
+        return;
+      }
+      let msg = "Contacts imported";
+      try {
+        const j = await res.json();
+        if (typeof j?.imported === "number") msg = `Imported ${j.imported} contacts`;
+        else if (j?.message) msg = j.message;
+      } catch {}
+      showToast(msg);
+    } catch (err) {
+      showToast(err?.message || "Import failed");
+    }
   });
 
   // Live PC Volume slider in Web Phone UI

@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.BroadcastReceiver;
+import android.content.ContentProviderOperation;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
@@ -39,6 +40,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.ContactsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.view.View;
@@ -69,7 +71,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -138,6 +144,10 @@ public class DropLaneService extends Service {
     public static volatile long shutdownAtMs = 0;
     public static volatile boolean autoCameraSync = false;
     public static volatile boolean keepBgActive = false;
+    public static volatile boolean allowBrowseFiles = true;
+    public static volatile boolean allowSmsToPc = true;
+    public static volatile boolean allowNotifsToPc = true;
+    public static volatile boolean allowContactsSync = true;
     public static volatile boolean pcSpeakerOnPhone = false;
     public static volatile int audioBufferMode = 1; // 0 = Low (~120ms), 1 = Smooth (~260ms), 2 = Ultra (~480ms)
     public static volatile int pcVolumePct = 50;
@@ -206,6 +216,10 @@ public class DropLaneService extends Service {
         autoOpenLinks = sp.getBoolean("auto_open_links", false);
         autoCameraSync = sp.getBoolean("auto_camera_sync", false);
         keepBgActive = sp.getBoolean("keep_bg_active", false);
+        allowBrowseFiles = sp.getBoolean("allow_browse_files", true);
+        allowSmsToPc = sp.getBoolean("allow_sms_to_pc", true);
+        allowNotifsToPc = sp.getBoolean("allow_notifs_to_pc", true);
+        allowContactsSync = sp.getBoolean("allow_contacts_sync", true);
         audioBufferMode = sp.getInt("audio_buffer_mode", 1);
         phoneAudioVolPct = sp.getInt("phone_audio_vol", 100);
         phoneAudioMuted = sp.getBoolean("phone_audio_muted", false);
@@ -223,25 +237,10 @@ public class DropLaneService extends Service {
         ioPool.execute(this::runUploadWorker);
         ioPool.execute(this::runSseController);
 
-        try {
-            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-            if (wm != null) {
-                multicastLock = wm.createMulticastLock("DropLaneBeacon");
-                multicastLock.setReferenceCounted(false);
-                multicastLock.acquire();
-                if (keepBgActive) {
-                    int wmode = Build.VERSION.SDK_INT >= 29
-                        ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                        : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
-                    idleWifiLock = wm.createWifiLock(wmode, "DropLane:IdleLinkWifi");
-                    idleWifiLock.setReferenceCounted(false);
-                    idleWifiLock.acquire();
-                }
-            }
-        } catch (Exception ignored) {}
-
         if (pcUrl.isEmpty()) {
             ioPool.execute(this::discoverPcUdp);
+        } else if (keepBgActive && connected) {
+            acquireIdleAndMulticastLocks();
         }
 
         registerBatteryWatcher();
@@ -315,9 +314,10 @@ public class DropLaneService extends Service {
         try { if (batteryReceiver != null) unregisterReceiver(batteryReceiver); } catch (Exception ignored) {}
         try { if (cameraObserver != null) getContentResolver().unregisterContentObserver(cameraObserver); } catch (Exception ignored) {}
         try { if (smsObserver != null) getContentResolver().unregisterContentObserver(smsObserver); } catch (Exception ignored) {}
-        try { if (multicastLock != null && multicastLock.isHeld()) multicastLock.release(); } catch (Exception ignored) {}
-        try { if (idleWifiLock != null && idleWifiLock.isHeld()) idleWifiLock.release(); } catch (Exception ignored) {}
+        releaseIdleAndMulticastLocks();
+        releaseAudioLocks();
         releaseTransferLocks();
+        wakeSseController();
         try { if (activeSseConn != null) activeSseConn.disconnect(); } catch (Exception ignored) {}
         try { if (phoneServer != null) phoneServer.close(); } catch (Exception ignored) {}
         ioPool.shutdownNow();
@@ -455,10 +455,291 @@ public class DropLaneService extends Service {
     }
 
     private void applyAuth(HttpURLConnection c) {
+        if (deviceId != null && !deviceId.isEmpty()) {
+            c.setRequestProperty("x-droplane-device-id", deviceId);
+        }
         if (authToken != null && !authToken.isEmpty()) {
             c.setRequestProperty("x-droplane-token", authToken);
             c.setRequestProperty("x-droplane-key", authToken);
         }
+    }
+
+    public static String categoryKeyForFile(String filename) {
+        if (filename == null) return "";
+        int dot = filename.lastIndexOf('.');
+        if (dot < 0 || dot + 1 >= filename.length()) return "";
+        String ext = filename.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+        switch (ext) {
+            case "mp4": case "mkv": case "avi": case "mov": case "webm":
+            case "wmv": case "flv": case "m4v": case "3gp": case "ts":
+            case "srt": case "vtt":
+                return "videos";
+            case "jpg": case "jpeg": case "png": case "gif": case "webp":
+            case "bmp": case "heic": case "heif": case "svg": case "tif":
+            case "tiff": case "raw": case "dng":
+                return "images";
+            case "pdf": case "doc": case "docx": case "xls": case "xlsx":
+            case "ppt": case "pptx": case "txt": case "md": case "rtf":
+            case "csv": case "odt": case "ods": case "odp": case "epub":
+            case "json": case "xml":
+                return "documents";
+            case "mp3": case "wav": case "flac": case "aac": case "ogg":
+            case "m4a": case "wma": case "opus": case "amr": case "mid":
+            case "midi":
+                return "audio";
+            default:
+                return "";
+        }
+    }
+
+    public File resolveIncomingDir(String filename) {
+        File def = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropLane");
+        String cat = categoryKeyForFile(filename);
+        if (!cat.isEmpty()) {
+            String custom = getSharedPreferences("droplane", MODE_PRIVATE).getString("save_dir_" + cat, "");
+            if (custom != null && !custom.trim().isEmpty()) {
+                File f = new File(custom.trim());
+                if (f.exists() || f.mkdirs()) return f;
+            }
+        }
+        if (!def.exists()) def.mkdirs();
+        return def;
+    }
+
+    public String getCategoryRelPath(File destDir) {
+        try {
+            File extRoot = Environment.getExternalStorageDirectory();
+            String rootPath = extRoot.getCanonicalPath();
+            String destPath = destDir.getCanonicalPath();
+            if (destPath.startsWith(rootPath + File.separator)) {
+                return destPath.substring(rootPath.length() + 1).replace('\\', '/');
+            }
+        } catch (Exception ignored) {}
+        return Environment.DIRECTORY_DOWNLOADS + "/DropLane";
+    }
+
+    private static String csvEscape(String s) {
+        if (s == null) return "";
+        if (s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")) {
+            return "\"" + s.replace("\"", "\"\"") + "\"";
+        }
+        return s;
+    }
+
+    private static List<String> parseCsvRow(String line) {
+        List<String> out = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        boolean inQuotes = false;
+        for (int i = 0; i < line.length(); i++) {
+            char ch = line.charAt(i);
+            if (inQuotes) {
+                if (ch == '"') {
+                    if (i + 1 < line.length() && line.charAt(i + 1) == '"') {
+                        cur.append('"');
+                        i++;
+                    } else {
+                        inQuotes = false;
+                    }
+                } else {
+                    cur.append(ch);
+                }
+            } else {
+                if (ch == '"') {
+                    inQuotes = true;
+                } else if (ch == ',') {
+                    out.add(cur.toString());
+                    cur.setLength(0);
+                } else {
+                    cur.append(ch);
+                }
+            }
+        }
+        out.add(cur.toString());
+        return out;
+    }
+
+    private static String normalizeImportPhone(String raw) {
+        if (raw == null) return "";
+        String p = raw.trim();
+        if (p.startsWith("=\"")) p = p.substring(2);
+        while (p.startsWith("'") || p.startsWith("\"")) p = p.substring(1);
+        while (p.endsWith("\"")) p = p.substring(0, p.length() - 1);
+        p = p.trim();
+        if (p.isEmpty()) return "";
+        String digits = p.replaceAll("[\\s\\-\\(\\)]", "");
+        if (digits.startsWith("+")) return digits;
+        if (digits.matches("1\\d{9}")) return "0" + digits;
+        return digits;
+    }
+
+    private byte[] exportContactsCsvBytes() {
+        StringBuilder sb = new StringBuilder();
+        sb.append('\uFEFF');
+        sb.append("id,name,phone,type,storage\r\n");
+        ContentResolver cr = getContentResolver();
+        String[] proj = {
+            ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+            ContactsContract.CommonDataKinds.Phone.NUMBER,
+            ContactsContract.CommonDataKinds.Phone.TYPE,
+            ContactsContract.CommonDataKinds.Phone.LABEL,
+            ContactsContract.RawContacts.ACCOUNT_TYPE,
+            ContactsContract.RawContacts.ACCOUNT_NAME
+        };
+        try (Cursor c = cr.query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI, proj, null, null,
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " ASC")) {
+            if (c != null) {
+                Set<String> seenPhones = new HashSet<>();
+                while (c.moveToNext()) {
+                    String id = c.getString(0);
+                    String name = c.getString(1);
+                    String num = c.getString(2);
+                    int typeInt = c.getInt(3);
+                    String label = c.getString(4);
+                    String accType = c.getString(5);
+                    String accName = c.getString(6);
+
+                    String accLow = ((accType == null ? "" : accType) + " " + (accName == null ? "" : accName))
+                        .toLowerCase(java.util.Locale.ROOT);
+                    if (accLow.contains("whatsapp business")
+                            || accLow.contains("whatsapp")
+                            || accLow.contains("telegram")
+                            || accLow.contains("messenger")
+                            || accLow.contains("meet")) {
+                        continue;
+                    }
+
+                    String normPhone = normalizeImportPhone(num);
+                    if (normPhone.isEmpty() || !seenPhones.add(normPhone)) {
+                        continue;
+                    }
+
+                    String typeStr = String.valueOf(ContactsContract.CommonDataKinds.Phone.getTypeLabel(getResources(), typeInt, label));
+                    String storage;
+                    if (accType != null && accType.toLowerCase(java.util.Locale.ROOT).contains("sim")) {
+                        storage = "SIM";
+                    } else if (accName != null && !accName.trim().isEmpty()) {
+                        storage = accName.trim();
+                    } else if (accType != null && !accType.trim().isEmpty()) {
+                        storage = accType.trim();
+                    } else {
+                        storage = "Phone";
+                    }
+                    String trimmedNum = num == null ? "" : num.trim();
+                    String safeNum = trimmedNum.replace("\"", "\"\"");
+                    String excelPhone = "=\"" + safeNum + "\"";
+                    sb.append(csvEscape(id == null ? "" : id)).append(',')
+                      .append(csvEscape(name == null ? "" : name)).append(',')
+                      .append(csvEscape(excelPhone)).append(',')
+                      .append(csvEscape(typeStr)).append(',')
+                      .append(csvEscape(storage)).append("\r\n");
+                }
+            }
+        } catch (Exception ignored) {}
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    private JSONObject importContactsCsv(String csv) {
+        JSONObject res = new JSONObject();
+        int imported = 0, updated = 0, skipped = 0;
+        if (csv == null) csv = "";
+        if (csv.startsWith("\uFEFF")) csv = csv.substring(1);
+
+        ContentResolver cr = getContentResolver();
+        Set<String> existingPhones = new HashSet<>();
+        Map<String, Long> contactIdToRawId = new HashMap<>();
+        try (Cursor c = cr.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                new String[]{
+                    ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+                    ContactsContract.CommonDataKinds.Phone.RAW_CONTACT_ID,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER
+                },
+                null, null, null)) {
+            if (c != null) {
+                while (c.moveToNext()) {
+                    String cid = c.getString(0);
+                    long rawId = c.getLong(1);
+                    String np = normalizeImportPhone(c.getString(2));
+                    if (cid != null && !cid.isEmpty() && !contactIdToRawId.containsKey(cid)) {
+                        contactIdToRawId.put(cid, rawId);
+                    }
+                    if (!np.isEmpty()) existingPhones.add(np);
+                }
+            }
+        } catch (Exception ignored) {}
+
+        String[] lines = csv.split("\\r?\\n");
+        boolean headerSkipped = false;
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) continue;
+            List<String> cols = parseCsvRow(rawLine);
+            if (!headerSkipped) {
+                headerSkipped = true;
+                String c0 = cols.size() > 0 ? cols.get(0).trim().toLowerCase(java.util.Locale.ROOT) : "";
+                String c1 = cols.size() > 1 ? cols.get(1).trim().toLowerCase(java.util.Locale.ROOT) : "";
+                if ("id".equals(c0) || "name".equals(c1)) continue;
+            }
+            String id = cols.size() > 0 ? cols.get(0).trim() : "";
+            String name = cols.size() > 1 ? cols.get(1).trim() : "";
+            String rawPhone = cols.size() > 2 ? cols.get(2) : "";
+            String phone = normalizeImportPhone(rawPhone);
+            if (phone.isEmpty()) {
+                skipped++;
+                continue;
+            }
+            if (existingPhones.contains(phone)) {
+                skipped++;
+                continue;
+            }
+            try {
+                if (!id.isEmpty() && contactIdToRawId.containsKey(id)) {
+                    long rawId = contactIdToRawId.get(id);
+                    ArrayList<ContentProviderOperation> ops = new ArrayList<>();
+                    ops.add(ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                        .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawId)
+                        .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
+                        .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, phone)
+                        .withValue(ContactsContract.CommonDataKinds.Phone.TYPE, ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE)
+                        .build());
+                    cr.applyBatch(ContactsContract.AUTHORITY, ops);
+                    existingPhones.add(phone);
+                    updated++;
+                } else {
+                    ArrayList<ContentProviderOperation> ops = new ArrayList<>();
+                    ops.add(ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
+                        .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, null)
+                        .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, null)
+                        .build());
+                    if (!name.isEmpty()) {
+                        ops.add(ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                            .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                            .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+                            .withValue(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME, name)
+                            .build());
+                    }
+                    ops.add(ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                        .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
+                        .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, phone)
+                        .withValue(ContactsContract.CommonDataKinds.Phone.TYPE, ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE)
+                        .build());
+                    cr.applyBatch(ContactsContract.AUTHORITY, ops);
+                    existingPhones.add(phone);
+                    imported++;
+                }
+            } catch (Exception ignored) {
+                skipped++;
+            }
+        }
+        try {
+            res.put("ok", true);
+            res.put("imported", imported);
+            res.put("updated", updated);
+            res.put("skipped", skipped);
+        } catch (Exception ignored) {}
+        return res;
     }
 
     public void setPcUrl(String rawUrl) {
@@ -476,6 +757,7 @@ public class DropLaneService extends Service {
             startQuietLinkForeground();
         }
         try { if (activeSseConn != null) activeSseConn.disconnect(); } catch (Exception ignored) {}
+        wakeSseController();
         broadcastState(true);
     }
 
@@ -483,20 +765,12 @@ public class DropLaneService extends Service {
         keepBgActive = enable;
         getSharedPreferences("droplane", MODE_PRIVATE).edit().putBoolean("keep_bg_active", enable).apply();
         if (enable) {
-            if (!pcUrl.isEmpty()) startQuietLinkForeground();
-            try {
-                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-                if (wm != null && (idleWifiLock == null || !idleWifiLock.isHeld())) {
-                    int wmode = Build.VERSION.SDK_INT >= 29
-                        ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                        : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
-                    idleWifiLock = wm.createWifiLock(wmode, "DropLane:IdleLinkWifi");
-                    idleWifiLock.setReferenceCounted(false);
-                    idleWifiLock.acquire();
-                }
-            } catch (Exception ignored) {}
+            if (connected) {
+                startQuietLinkForeground();
+                acquireIdleAndMulticastLocks();
+            }
         } else {
-            try { if (idleWifiLock != null && idleWifiLock.isHeld()) idleWifiLock.release(); } catch (Exception ignored) {}
+            releaseIdleAndMulticastLocks();
             if (!hasActiveTransfers() && !pcSpeakerOnPhone && !isRinging) {
                 releaseTransferLocks();
                 try {
@@ -505,6 +779,30 @@ public class DropLaneService extends Service {
                 } catch (Exception ignored) {}
             }
         }
+        broadcastState(true);
+    }
+
+    public void setAllowBrowseFiles(boolean allow) {
+        allowBrowseFiles = allow;
+        getSharedPreferences("droplane", MODE_PRIVATE).edit().putBoolean("allow_browse_files", allow).apply();
+        broadcastState(true);
+    }
+
+    public void setAllowSmsToPc(boolean allow) {
+        allowSmsToPc = allow;
+        getSharedPreferences("droplane", MODE_PRIVATE).edit().putBoolean("allow_sms_to_pc", allow).apply();
+        broadcastState(true);
+    }
+
+    public void setAllowNotifsToPc(boolean allow) {
+        allowNotifsToPc = allow;
+        getSharedPreferences("droplane", MODE_PRIVATE).edit().putBoolean("allow_notifs_to_pc", allow).apply();
+        broadcastState(true);
+    }
+
+    public void setAllowContactsSync(boolean allow) {
+        allowContactsSync = allow;
+        getSharedPreferences("droplane", MODE_PRIVATE).edit().putBoolean("allow_contacts_sync", allow).apply();
         broadcastState(true);
     }
 
@@ -669,7 +967,7 @@ public class DropLaneService extends Service {
             c.setRequestMethod("POST");
             c.setDoOutput(true);
             c.setRequestProperty("Content-Type", "application/json");
-            if (!authToken.isEmpty()) c.setRequestProperty("x-droplane-token", authToken);
+            applyAuth(c);
             JSONObject b = new JSONObject();
             b.put("device_id", deviceId);
             b.put("device_name", deviceName);
@@ -804,11 +1102,38 @@ public class DropLaneService extends Service {
         }
     }
 
+    private final Object sseSleepMonitor = new Object();
+    private volatile boolean sseWakeReset = false;
+
+    private void wakeSseController() {
+        sseWakeReset = true;
+        synchronized (sseSleepMonitor) {
+            sseSleepMonitor.notifyAll();
+        }
+    }
+
+    private void sleepSseBackoff(long waitMs) throws InterruptedException {
+        synchronized (sseSleepMonitor) {
+            if (running && !sseWakeReset) {
+                sseSleepMonitor.wait(waitMs);
+            }
+        }
+    }
+
     private void runSseController() {
+        final long[] backoffSteps = {2000L, 5000L, 15000L};
+        int backoffIdx = 0;
         while (running) {
+            if (sseWakeReset) {
+                sseWakeReset = false;
+                backoffIdx = 0;
+            }
             String base = pcUrl;
             if (base == null || base.isEmpty()) {
-                try { Thread.sleep(1500); } catch (InterruptedException e) { break; }
+                releaseIdleAndMulticastLocks();
+                long waitMs = backoffSteps[backoffIdx];
+                if (backoffIdx < backoffSteps.length - 1) backoffIdx++;
+                try { sleepSseBackoff(waitMs); } catch (InterruptedException e) { break; }
                 continue;
             }
             try {
@@ -826,9 +1151,13 @@ public class DropLaneService extends Service {
 
                 int sseCode = conn.getResponseCode();
                 if (sseCode == 200) {
+                    backoffIdx = 0;
                     waitingApproval = false;
                     connected = true;
-                    if (keepBgActive) startQuietLinkForeground();
+                    if (keepBgActive) {
+                        startQuietLinkForeground();
+                        acquireIdleAndMulticastLocks();
+                    }
                     if (pcName == null || pcName.trim().isEmpty() || "Searching PC...".equals(pcName)) {
                         String fallbackName = "PC";
                         try {
@@ -851,14 +1180,18 @@ public class DropLaneService extends Service {
                 } else if (sseCode == 403) {
                     waitingApproval = true;
                     connected = false;
+                    releaseIdleAndMulticastLocks();
                     updateNotif("Waiting for PC approval...");
                     broadcastState(true);
                 }
             } catch (Exception ignored) {}
             connected = false;
+            releaseIdleAndMulticastLocks();
             updateNotif(waitingApproval ? "Waiting for PC approval..." : (pcUrl.isEmpty() ? "Ready to link PC" : "Reconnecting..."));
             broadcastState(true);
-            try { Thread.sleep(2500); } catch (InterruptedException e) { break; }
+            long waitMs = backoffSteps[backoffIdx];
+            if (backoffIdx < backoffSteps.length - 1) backoffIdx++;
+            try { sleepSseBackoff(waitMs); } catch (InterruptedException e) { break; }
         }
     }
 
@@ -867,7 +1200,7 @@ public class DropLaneService extends Service {
             HttpURLConnection c = (HttpURLConnection) new URL(base + "/api/info?device_id=" + enc(deviceId)).openConnection();
             c.setConnectTimeout(4000);
             c.setReadTimeout(4000);
-            if (!authToken.isEmpty()) c.setRequestProperty("x-droplane-token", authToken);
+            applyAuth(c);
             if (c.getResponseCode() == 200) {
                 JSONObject info = new JSONObject(readAllText(c.getInputStream()));
                 String fetchedName = info.optString("device_name", "").trim();
@@ -1015,6 +1348,7 @@ public class DropLaneService extends Service {
                 HttpURLConnection rc = (HttpURLConnection) new URL(pcUrl + "/api/offer/reject").openConnection();
                 rc.setRequestMethod("POST");
                 rc.setDoOutput(true);
+                applyAuth(rc);
                 rc.setRequestProperty("Content-Type", "application/json");
                 JSONObject b = new JSONObject();
                 b.put("offer_id", offId);
@@ -1059,7 +1393,7 @@ public class DropLaneService extends Service {
                 HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
                 conn.setConnectTimeout(8000);
                 conn.setReadTimeout(30000);
-                if (!authToken.isEmpty()) conn.setRequestProperty("x-droplane-token", authToken);
+                applyAuth(conn);
 
                 long contentLen = conn.getContentLengthLong();
                 if (contentLen > 0) row.size = contentLen;
@@ -1070,7 +1404,8 @@ public class DropLaneService extends Service {
                 long t0 = System.currentTimeMillis();
                 long loaded = 0;
                 byte[] buf = new byte[256 * 1024];
-                File dest = uniqueFile(dlRoot, saveName);
+                File targetDir = resolveIncomingDir(saveName);
+                File dest = uniqueFile(targetDir, saveName);
                 String savedDisplay = dest.getName();
                 String savedPath = dest.getAbsolutePath();
                 boolean savedOk = false;
@@ -1103,7 +1438,7 @@ public class DropLaneService extends Service {
                                 }
                             }
                             if (msMime != null && !msMime.isEmpty()) cv.put(MediaStore.Downloads.MIME_TYPE, msMime);
-                            cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DropLane");
+                            cv.put(MediaStore.Downloads.RELATIVE_PATH, getCategoryRelPath(targetDir));
                             cv.put(MediaStore.Downloads.IS_PENDING, 1);
                             Uri msUri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
                             if (msUri != null) {
@@ -1151,6 +1486,7 @@ public class DropLaneService extends Service {
         try {
             HttpURLConnection dc = (HttpURLConnection) new URL(pcUrl + "/api/offers/" + enc(offId)).openConnection();
             dc.setRequestMethod("DELETE");
+            applyAuth(dc);
             dc.getResponseCode();
         } catch (Exception ignored) {}
     }
@@ -1306,7 +1642,7 @@ public class DropLaneService extends Service {
                     + "&device_id=" + enc(deviceId) + "&sender=" + enc(deviceName);
                 HttpURLConnection chk = (HttpURLConnection) new URL(chkUrl).openConnection();
                 chk.setConnectTimeout(4000);
-                if (!authToken.isEmpty()) chk.setRequestProperty("x-droplane-token", authToken);
+                applyAuth(chk);
                 int chkCode = chk.getResponseCode();
                 if (chkCode == 403) {
                     entry.status = "blocked";
@@ -1326,7 +1662,7 @@ public class DropLaneService extends Service {
                 try {
                     HttpURLConnection offC = (HttpURLConnection) new URL(pcUrl + "/api/upload/offset?rel=" + enc(name) + "&size=" + size).openConnection();
                     offC.setConnectTimeout(3000);
-                    if (!authToken.isEmpty()) offC.setRequestProperty("x-droplane-token", authToken);
+                    applyAuth(offC);
                     if (offC.getResponseCode() == 200) {
                         long off = new JSONObject(readAllText(offC.getInputStream())).optLong("offset", 0);
                         if (off > 0 && off < size) {
@@ -1346,7 +1682,7 @@ public class DropLaneService extends Service {
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(8000);
             conn.setReadTimeout(60000);
-            if (!authToken.isEmpty()) conn.setRequestProperty("x-droplane-token", authToken);
+            applyAuth(conn);
             if (mimeType != null && !mimeType.isEmpty()) conn.setRequestProperty("Content-Type", mimeType);
             if (size > 0) conn.setFixedLengthStreamingMode(size - resumeOffset);
             else conn.setChunkedStreamingMode(256 * 1024);
@@ -1403,7 +1739,7 @@ public class DropLaneService extends Service {
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
-                if (!authToken.isEmpty()) c.setRequestProperty("x-droplane-token", authToken);
+                applyAuth(c);
                 JSONObject body = new JSONObject();
                 body.put("text", cleanText);
                 body.put("sender_name", deviceName);
@@ -1431,7 +1767,7 @@ public class DropLaneService extends Service {
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
                 conn.setChunkedStreamingMode(65536);
-                if (!authToken.isEmpty()) conn.setRequestProperty("x-droplane-token", authToken);
+                applyAuth(conn);
                 byte[] buf = new byte[32768];
                 try (java.io.FileInputStream is = new java.io.FileInputStream(voice); OutputStream os = conn.getOutputStream()) {
                     int n;
@@ -1464,7 +1800,7 @@ public class DropLaneService extends Service {
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
                 conn.setChunkedStreamingMode(65536);
-                if (!authToken.isEmpty()) conn.setRequestProperty("x-droplane-token", authToken);
+                applyAuth(conn);
                 if (mimeType != null && !mimeType.isEmpty()) conn.setRequestProperty("Content-Type", mimeType);
                 byte[] buf = new byte[65536];
                 try (InputStream is = cr.openInputStream(uri); OutputStream os = conn.getOutputStream()) {
@@ -1486,7 +1822,7 @@ public class DropLaneService extends Service {
             try {
                 HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/clipboard/" + enc(id) + "/pin").openConnection();
                 c.setRequestMethod("POST");
-                if (!authToken.isEmpty()) c.setRequestProperty("x-droplane-token", authToken);
+                applyAuth(c);
                 c.getResponseCode();
             } catch (Exception ignored) {}
         });
@@ -1498,7 +1834,7 @@ public class DropLaneService extends Service {
             try {
                 HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/clipboard/" + enc(id)).openConnection();
                 c.setRequestMethod("DELETE");
-                if (!authToken.isEmpty()) c.setRequestProperty("x-droplane-token", authToken);
+                applyAuth(c);
                 c.getResponseCode();
             } catch (Exception ignored) {}
         });
@@ -1510,7 +1846,7 @@ public class DropLaneService extends Service {
             try {
                 HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/clipboard").openConnection();
                 c.setRequestMethod("DELETE");
-                if (!authToken.isEmpty()) c.setRequestProperty("x-droplane-token", authToken);
+                applyAuth(c);
                 c.getResponseCode();
             } catch (Exception ignored) {}
         });
@@ -1521,6 +1857,15 @@ public class DropLaneService extends Service {
     }
 
     public static void postPhoneNotification(Context ctx, String app, String title, String text, long ts) {
+        if (!allowNotifsToPc) return;
+        if (ctx != null) {
+            try {
+                if (!ctx.getApplicationContext().getSharedPreferences("droplane", MODE_PRIVATE)
+                        .getBoolean("allow_notifs_to_pc", true)) {
+                    return;
+                }
+            } catch (Exception ignored) {}
+        }
         String base = pcUrl;
         String tok = authToken;
         if (ctx != null && ((base == null || base.isEmpty()) || (tok == null || tok.isEmpty()))) {
@@ -1530,9 +1875,16 @@ public class DropLaneService extends Service {
                 if (tok == null || tok.isEmpty()) tok = sp.getString("auth_token", "");
             } catch (Exception ignored) {}
         }
+        String devId = deviceId;
+        if (ctx != null && (devId == null || devId.isEmpty())) {
+            try {
+                devId = ctx.getApplicationContext().getSharedPreferences("droplane", MODE_PRIVATE).getString("device_id", "");
+            } catch (Exception ignored) {}
+        }
         if (base == null || base.isEmpty()) return;
         final String fBase = normalizeUrl(base);
         final String fTok = tok == null ? "" : tok;
+        final String fDevId = devId == null ? "" : devId;
         new Thread(() -> {
             try {
                 HttpURLConnection c = (HttpURLConnection) new URL(fBase + "/api/phone/notification").openConnection();
@@ -1541,6 +1893,7 @@ public class DropLaneService extends Service {
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
+                if (!fDevId.isEmpty()) c.setRequestProperty("x-droplane-device-id", fDevId);
                 if (!fTok.isEmpty()) c.setRequestProperty("x-droplane-token", fTok);
                 JSONObject b = new JSONObject();
                 b.put("app", app);
@@ -1565,7 +1918,7 @@ public class DropLaneService extends Service {
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
-                if (!authToken.isEmpty()) c.setRequestProperty("x-droplane-token", authToken);
+                applyAuth(c);
                 JSONObject b = new JSONObject();
                 if (saveDir != null) b.put("save_dir", saveDir);
                 if (rules != null) b.put("folder_rules", rules);
@@ -1604,7 +1957,7 @@ public class DropLaneService extends Service {
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
-                if (!authToken.isEmpty()) c.setRequestProperty("x-droplane-token", authToken);
+                applyAuth(c);
                 JSONObject b = new JSONObject();
                 b.put("action", action);
                 if (minutes > 0) b.put("minutes", minutes);
@@ -1671,7 +2024,83 @@ public class DropLaneService extends Service {
             File root = Environment.getExternalStorageDirectory();
             File target = resolveSafeStorage(root, relParam);
 
-            if ("/list".equals(pathOnly)) {
+            if ("/contacts/export".equals(pathOnly)) {
+                if (!allowContactsSync) {
+                    byte[] err = "{\"ok\":false,\"error\":\"Contacts sync disabled in phone Settings\"}".getBytes(StandardCharsets.UTF_8);
+                    os.write(("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: "
+                        + err.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+                    os.write(err);
+                    os.flush();
+                    return;
+                }
+                if (checkSelfPermission(android.Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                    byte[] err = "{\"ok\":false,\"error\":\"Grant Contacts permission on phone first\"}".getBytes(StandardCharsets.UTF_8);
+                    os.write(("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: "
+                        + err.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+                    os.write(err);
+                    os.flush();
+                    return;
+                }
+                byte[] csv = exportContactsCsvBytes();
+                os.write(("HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Length: "
+                    + csv.length + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+                os.write(csv);
+                os.flush();
+                return;
+            }
+
+            if ("/contacts/import".equals(pathOnly)) {
+                if (!allowContactsSync) {
+                    byte[] err = "{\"ok\":false,\"error\":\"Contacts sync disabled in phone Settings\"}".getBytes(StandardCharsets.UTF_8);
+                    os.write(("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: "
+                        + err.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+                    os.write(err);
+                    os.flush();
+                    return;
+                }
+                if (checkSelfPermission(android.Manifest.permission.WRITE_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                    byte[] err = "{\"ok\":false,\"error\":\"Grant Contacts write permission on phone first\"}".getBytes(StandardCharsets.UTF_8);
+                    os.write(("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: "
+                        + err.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+                    os.write(err);
+                    os.flush();
+                    return;
+                }
+                int clen = 0;
+                for (String hl : hdr.toString().split("\r\n")) {
+                    if (hl.toLowerCase(java.util.Locale.ROOT).startsWith("content-length:")) {
+                        try { clen = Integer.parseInt(hl.substring(15).trim()); } catch (Exception ignored) {}
+                    }
+                }
+                ByteArrayOutputStream reqBody = new ByteArrayOutputStream();
+                byte[] rbuf = new byte[8192];
+                int rem = clen > 0 ? Math.min(clen, 10 * 1024 * 1024) : 0;
+                while (rem > 0) {
+                    int nr = bis.read(rbuf, 0, Math.min(rbuf.length, rem));
+                    if (nr <= 0) break;
+                    reqBody.write(rbuf, 0, nr);
+                    rem -= nr;
+                }
+                String csvStr = reqBody.toString("UTF-8");
+                JSONObject impRes = importContactsCsv(csvStr);
+                byte[] body = impRes.toString().getBytes(StandardCharsets.UTF_8);
+                os.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
+                    + body.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+                os.write(body);
+                os.flush();
+                return;
+            }
+
+            if (!allowBrowseFiles && ("/list".equals(pathOnly) || "/files".equals(pathOnly) || "/thumb".equals(pathOnly) || "/file".equals(pathOnly))) {
+                byte[] err = "{\"ok\":false,\"error\":\"File browsing disabled in phone Settings\"}".getBytes(StandardCharsets.UTF_8);
+                os.write(("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: "
+                    + err.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+                os.write(err);
+                os.flush();
+                return;
+            }
+
+            if ("/list".equals(pathOnly) || "/files".equals(pathOnly)) {
                 JSONObject res = new JSONObject();
                 res.put("ok", true);
                 res.put("dir", relParam);
@@ -1894,7 +2323,7 @@ public class DropLaneService extends Service {
                 HttpURLConnection conn = (HttpURLConnection) new URL(pcUrl + relUrl).openConnection();
                 conn.setConnectTimeout(5000);
                 conn.setReadTimeout(60000);
-                if (!authToken.isEmpty()) conn.setRequestProperty("x-droplane-token", authToken);
+                applyAuth(conn);
                 if (conn.getResponseCode() != 200) { sendToast("Download failed"); return; }
                 byte[] buf = new byte[131072];
                 try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(dest)) {
@@ -1926,7 +2355,7 @@ public class DropLaneService extends Service {
                     c.setRequestMethod("POST");
                     c.setDoOutput(true);
                     c.setRequestProperty("Content-Type", "application/json");
-                    if (!authToken.isEmpty()) c.setRequestProperty("x-droplane-token", authToken);
+                    applyAuth(c);
                     JSONObject j = new JSONObject();
                     j.put("enabled", en);
                     j.put("device_id", deviceId);
@@ -1999,7 +2428,7 @@ public class DropLaneService extends Service {
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
-                if (!authToken.isEmpty()) c.setRequestProperty("x-droplane-token", authToken);
+                applyAuth(c);
                 JSONObject b = new JSONObject();
                 b.put("level", pct);
                 b.put("charging", charging);
@@ -2253,7 +2682,7 @@ public class DropLaneService extends Service {
         smsObserver = new ContentObserver(bgHandler) {
             @Override
             public void onChange(boolean selfChange) {
-                if (pcUrl == null || pcUrl.isEmpty()) return;
+                if (!allowSmsToPc || pcUrl == null || pcUrl.isEmpty()) return;
                 bgHandler.removeCallbacks(smsSyncDebounced);
                 bgHandler.postDelayed(smsSyncDebounced, 800);
             }
@@ -2273,7 +2702,7 @@ public class DropLaneService extends Service {
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
-                if (!authToken.isEmpty()) c.setRequestProperty("x-droplane-token", authToken);
+                applyAuth(c);
                 JSONObject b = new JSONObject();
                 b.put("action", action);
                 try (OutputStream os = c.getOutputStream()) {
@@ -2304,7 +2733,7 @@ public class DropLaneService extends Service {
     }
 
     public void syncAllSmsMessages() {
-        if (pcUrl == null || pcUrl.isEmpty()) return;
+        if (!allowSmsToPc || pcUrl == null || pcUrl.isEmpty()) return;
         try {
             if (checkSelfPermission(android.Manifest.permission.READ_SMS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 return;
@@ -2355,6 +2784,32 @@ public class DropLaneService extends Service {
             }
             conn.getResponseCode();
         } catch (Exception ignored) {}
+    }
+
+    private void acquireIdleAndMulticastLocks() {
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wm != null) {
+                if (multicastLock == null || !multicastLock.isHeld()) {
+                    multicastLock = wm.createMulticastLock("DropLaneBeacon");
+                    multicastLock.setReferenceCounted(false);
+                    multicastLock.acquire();
+                }
+                if (keepBgActive && (idleWifiLock == null || !idleWifiLock.isHeld())) {
+                    int wmode = Build.VERSION.SDK_INT >= 29
+                        ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    idleWifiLock = wm.createWifiLock(wmode, "DropLane:IdleLinkWifi");
+                    idleWifiLock.setReferenceCounted(false);
+                    idleWifiLock.acquire();
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void releaseIdleAndMulticastLocks() {
+        try { if (multicastLock != null && multicastLock.isHeld()) multicastLock.release(); } catch (Exception ignored) {}
+        try { if (idleWifiLock != null && idleWifiLock.isHeld()) idleWifiLock.release(); } catch (Exception ignored) {}
     }
 
     private void acquireAudioLocks() {
@@ -2453,12 +2908,13 @@ public class DropLaneService extends Service {
         if (pcUrl == null || pcUrl.isEmpty()) { sendToast("Connect to PC first"); return; }
         stopPcSpeaker();
         pcSpeakerOnPhone = true;
-        acquireAudioLocks();
-        startAudioForeground();
-        refreshPcVolume();
-        broadcastState(true);
+        try {
+            acquireAudioLocks();
+            startAudioForeground();
+            refreshPcVolume();
+            broadcastState(true);
 
-        speakerThread = new Thread(() -> {
+            speakerThread = new Thread(() -> {
             AudioTrack track = null;
             final int rate = AUDIO_SAMPLE_RATE; // 32000 Hz mono 16-bit LE (64000 bytes/s)
             final int bytesPerSec = rate * 2;
@@ -2569,7 +3025,12 @@ public class DropLaneService extends Service {
                 broadcastState(true);
             }
         }, "DropLanePcSpeaker");
-        speakerThread.start();
+            speakerThread.start();
+        } catch (Throwable t) {
+            pcSpeakerOnPhone = false;
+            releaseAudioLocks();
+            throw t;
+        }
     }
 
     public void stopPcSpeaker() {

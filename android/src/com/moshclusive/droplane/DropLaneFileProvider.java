@@ -77,18 +77,58 @@ public class DropLaneFileProvider extends ContentProvider {
         return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
+    public static String mimeForName(String name) {
+        if (name == null) return null;
+        int dot = name.lastIndexOf('.');
+        if (dot < 0 || dot + 1 >= name.length()) return null;
+        String ext = name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+        switch (ext) {
+            case "apk": return "application/vnd.android.package-archive";
+            case "mp4": case "m4v": return "video/mp4";
+            case "mkv": return "video/x-matroska";
+            case "webm": return "video/webm";
+            case "mov": return "video/quicktime";
+            case "avi": return "video/x-msvideo";
+            case "3gp": return "video/3gpp";
+            case "srt": return "application/x-subrip";
+            case "vtt": return "text/vtt";
+            case "jpg": case "jpeg": return "image/jpeg";
+            case "png": return "image/png";
+            case "webp": return "image/webp";
+            case "gif": return "image/gif";
+            case "bmp": return "image/bmp";
+            case "heic": case "heif": return "image/heic";
+            case "svg": return "image/svg+xml";
+            case "mp3": return "audio/mpeg";
+            case "m4a": return "audio/mp4";
+            case "wav": return "audio/wav";
+            case "ogg": return "audio/ogg";
+            case "flac": return "audio/flac";
+            case "opus": return "audio/opus";
+            case "pdf": return "application/pdf";
+            case "doc": return "application/msword";
+            case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+            case "xls": return "application/vnd.ms-excel";
+            case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+            case "ppt": return "application/vnd.ms-powerpoint";
+            case "pptx": return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+            case "txt": case "md": case "log": return "text/plain";
+            case "csv": return "text/csv";
+            case "json": return "application/json";
+            case "zip": return "application/zip";
+            case "rar": return "application/vnd.rar";
+            case "7z": return "application/x-7z-compressed";
+            default:
+                String m = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                return (m != null && !m.isEmpty()) ? m : null;
+        }
+    }
+
     @Override
     public String getType(Uri uri) {
         String seg = uri.getLastPathSegment();
-        if (seg != null) {
-            int dot = seg.lastIndexOf('.');
-            if (dot >= 0 && dot + 1 < seg.length()) {
-                String ext = seg.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
-                String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
-                if (mime != null && !mime.isEmpty()) return mime;
-            }
-        }
-        return "application/octet-stream";
+        String m = mimeForName(seg);
+        return m != null ? m : "application/octet-stream";
     }
 
     @Override

@@ -308,7 +308,6 @@ fn extract_request_key(req: &Request<Incoming>) -> Option<String> {
         .headers()
         .get("x-droplane-key")
         .or_else(|| req.headers().get("x-droplane-token"))
-        .or_else(|| req.headers().get("x-swiftshare-token"))
         .and_then(|v| v.to_str().ok())
     {
         let t = k.trim();
@@ -341,27 +340,41 @@ fn is_authorized(req: &Request<Incoming>, remote: SocketAddr, state: &SharedStat
     if remote.ip().is_loopback() && !proxied {
         return true;
     }
+    let path = req.uri().path();
+    let is_sensitive = path.starts_with("/api/power")
+        || path.starts_with("/api/vault")
+        || path.starts_with("/api/phone/sms")
+        || path.starts_with("/api/clipboard");
     let st = state.lock().unwrap();
+    if let Some(tok) = extract_request_key(req) {
+        if st.auth_tokens.contains(&tok)
+            || (!st.config.remote_key.is_empty() && tok == st.config.remote_key)
+        {
+            return true;
+        }
+    }
+    if is_sensitive {
+        if !proxied {
+            if let Some(did) = req
+                .headers()
+                .get("x-droplane-device-id")
+                .and_then(|v| v.to_str().ok())
+            {
+                let did = did.trim();
+                if !did.is_empty() && st.config.saved_devices.iter().any(|d| d.id == did) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     // On direct local LAN/Tailscale (non-tunneled), keep access effortless with zero PIN.
     // On public internet tunnels (Cloudflare proxy), require the private remote_key.
     if !proxied && st.config.pin.is_empty() {
         return true;
     }
-    if proxied {
-        if st.config.remote_key.is_empty() {
-            return true;
-        }
-        if let Some(k) = extract_request_key(req) {
-            if k == st.config.remote_key || st.auth_tokens.contains(&k) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if let Some(tok) = extract_request_key(req) {
-        if st.auth_tokens.contains(&tok) || (!st.config.remote_key.is_empty() && tok == st.config.remote_key) {
-            return true;
-        }
+    if proxied && st.config.remote_key.is_empty() {
+        return true;
     }
     false
 }
@@ -748,8 +761,9 @@ async fn handle_request(
             if let Some(k) = q.get("key") {
                 let rk = state.lock().unwrap().config.remote_key.clone();
                 if !rk.is_empty() && k.trim() == rk {
+                    let secure_attr = if is_proxied_request(&req) { "; Secure" } else { "" };
                     if let Ok(hv) = http::HeaderValue::from_str(&format!(
-                        "droplane_key={rk}; Path=/; SameSite=Lax; Max-Age=2592000"
+                        "droplane_key={rk}; Path=/; HttpOnly; SameSite=Lax{secure_attr}; Max-Age=2592000"
                     )) {
                         resp.headers_mut().insert(header::SET_COOKIE, hv);
                     }
@@ -853,7 +867,7 @@ self.addEventListener('fetch', (e) => {
         (Method::GET, "/api/health") => {
             return Ok(json_resp(
                 StatusCode::OK,
-                serde_json::json!({ "ok": true, "app": "DropLane", "version": "4.7.0" }),
+                serde_json::json!({ "ok": true, "app": "DropLane", "version": "4.9.0" }),
             ));
         }
         (Method::GET, "/api/qr") => {
@@ -964,6 +978,7 @@ self.addEventListener('fetch', (e) => {
                 serde_json::json!({
                     "pc_id": st.config.pc_id,
                     "device_name": st.config.device_name,
+                    "hostname": win::pc_hostname(),
                     "port": port,
                     "is_host": is_host,
                     "approved": approved,
@@ -2117,6 +2132,112 @@ self.addEventListener('fetch', (e) => {
             }),
         );
         return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true })));
+    }
+
+    // Host-only Phone Contacts CSV Export / Import proxy
+    if is_host && method == Method::GET && path == "/api/phone/contacts/export" {
+        let q = parse_query(req.uri());
+        let dev_id = q.get("dev").cloned().unwrap_or_default();
+        let target = {
+            let st = state.lock().unwrap();
+            st.device_views().into_iter().find(|d| {
+                d.online && d.phone_port > 0 && (dev_id.is_empty() || d.id == dev_id)
+            })
+        };
+        let Some(dev) = target else {
+            return Ok(json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "Connect DropLane Android app on phone first" }),
+            ));
+        };
+        match phone_http_get_bytes(&dev.ip, dev.phone_port, "/contacts/export").await {
+            Ok((status, body)) if status == 200 => {
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+                    .header(
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"contacts_backup.csv\"",
+                    )
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(full_bytes(body))
+                    .unwrap());
+            }
+            Ok((status, body)) => {
+                let msg = String::from_utf8_lossy(&body).to_string();
+                return Ok(Response::builder()
+                    .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY))
+                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .body(full_bytes(msg.into_bytes()))
+                    .unwrap());
+            }
+            Err(e) => {
+                return Ok(json_resp(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({ "error": e }),
+                ));
+            }
+        }
+    }
+
+    if is_host && method == Method::POST && path == "/api/phone/contacts/import" {
+        let q = parse_query(req.uri());
+        let dev_id = q.get("dev").cloned().unwrap_or_default();
+        let target = {
+            let st = state.lock().unwrap();
+            st.device_views().into_iter().find(|d| {
+                d.online && d.phone_port > 0 && (dev_id.is_empty() || d.id == dev_id)
+            })
+        };
+        let Some(dev) = target else {
+            return Ok(json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "Connect DropLane Android app on phone first" }),
+            ));
+        };
+        let csv_bytes = match req.into_body().collect().await {
+            Ok(col) => col.to_bytes().to_vec(),
+            Err(e) => {
+                return Ok(json_resp(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": format!("Read body failed: {e}") }),
+                ));
+            }
+        };
+        if csv_bytes.len() > 10 * 1024 * 1024 {
+            return Ok(json_resp(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({ "error": "CSV file too large" }),
+            ));
+        }
+        match phone_http_post_bytes(
+            &dev.ip,
+            dev.phone_port,
+            "/contacts/import",
+            "text/csv; charset=utf-8",
+            &csv_bytes,
+        )
+        .await
+        {
+            Ok((status, body)) => {
+                let ct = if body.first() == Some(&b'{') {
+                    "application/json; charset=utf-8"
+                } else {
+                    "text/plain; charset=utf-8"
+                };
+                return Ok(Response::builder()
+                    .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
+                    .header(header::CONTENT_TYPE, ct)
+                    .body(full_bytes(body))
+                    .unwrap());
+            }
+            Err(e) => {
+                return Ok(json_resp(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({ "error": e }),
+                ));
+            }
+        }
     }
 
     // Host-only Phone Internal Storage Explorer proxy (requires DropLane APK running on phone)
@@ -4600,6 +4721,55 @@ async fn phone_http_get_bytes(ip: &str, port: u16, uri_path: &str) -> Result<(u1
         body.extend_from_slice(&buf[..n]);
     }
     Ok((status, body))
+}
+
+async fn phone_http_post_bytes(
+    ip: &str,
+    port: u16,
+    uri_path: &str,
+    content_type: &str,
+    payload: &[u8],
+) -> Result<(u16, Vec<u8>), String> {
+    let addr = format!("{ip}:{port}");
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        TcpStream::connect(&addr),
+    )
+    .await
+    .map_err(|_| "Phone connection timed out".to_string())?
+    .map_err(|e| format!("Phone offline: {e}"))?;
+    let req_head = format!(
+        "POST {uri_path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream
+        .write_all(req_head.as_bytes())
+        .await
+        .map_err(|e| format!("Write header failed: {e}"))?;
+    stream
+        .write_all(payload)
+        .await
+        .map_err(|e| format!("Write body failed: {e}"))?;
+    let mut resp = Vec::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        let n = stream.read(&mut buf).await.map_err(|e| format!("Read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        resp.extend_from_slice(&buf[..n]);
+    }
+    let Some(split_idx) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("Invalid response from phone".to_string());
+    };
+    let head = String::from_utf8_lossy(&resp[..split_idx]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(502);
+    Ok((status, resp[split_idx + 4..].to_vec()))
 }
 
 async fn stream_offer_file_with_progress(
