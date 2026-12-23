@@ -33,16 +33,10 @@ Set your keystore password in an environment variable, never in a file:
 $env:DROPLANE_KEYSTORE_PASS = "your-keystore-password"
 ```
 
-Place your own keystore at `android\droplane-release-auto.jks` (or edit the path in `build apk.bat`), then run:
-
-```powershell
-.\build apk.bat
-```
-
-The signed `DropLane.apk` is created in the project root.
+Place your own keystore at `android\droplane-release-auto.jks`, then build with the Android SDK command line tools: compile resources with `aapt2`, compile the Java sources in `android\src` with `javac`, convert to dex with `d8`, package and align the APK, and sign it with `apksigner` using your keystore and the `DROPLANE_KEYSTORE_PASS` environment variable.
 
 **Never commit a keystore, a keystore password, or your personal `droplane.json` config.** The `.gitignore` already covers them.
 
 ## Installer
 
-The Windows installer script is `DropLane.iss` (Inno Setup). Build the PC app first, then compile the script with Inno Setup, or run `build setup.bat`.
+The Windows installer script is `DropLane.iss` (Inno Setup). Build the PC app first, copy `target\release\droplane.exe` to `DropLane.exe` in the project root, then compile the script with Inno Setup (`ISCC.exe DropLane.iss`).
