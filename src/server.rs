@@ -616,6 +616,228 @@ impl<W: Write> StreamZip<W> {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+struct PersistedOfferItem {
+    id: String,
+    name: String,
+    size: u64,
+    is_dir: bool,
+    file_count: usize,
+    ext: String,
+    disk_path: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+struct PersistedOffer {
+    id: String,
+    target_device_id: Option<String>,
+    target_name: String,
+    sender_name: String,
+    total_size: u64,
+    items: Vec<PersistedOfferItem>,
+    created_at: u64,
+    #[serde(default)]
+    delivered_to_phone: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+struct PendingPhoneStore {
+    #[serde(default)]
+    offers: Vec<PersistedOffer>,
+    #[serde(default)]
+    undelivered_clip_ids: Vec<String>,
+}
+
+static PENDING_PHONE_STORE: std::sync::OnceLock<std::sync::Mutex<PendingPhoneStore>> =
+    std::sync::OnceLock::new();
+
+fn pending_store_path() -> PathBuf {
+    win::app_data_dir().join("pending_to_phone.json")
+}
+
+fn pending_store() -> &'static std::sync::Mutex<PendingPhoneStore> {
+    PENDING_PHONE_STORE.get_or_init(|| {
+        let p = pending_store_path();
+        let loaded = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<PendingPhoneStore>(&s).ok())
+            .unwrap_or_default();
+        std::sync::Mutex::new(loaded)
+    })
+}
+
+fn save_pending_store(store: &PendingPhoneStore) {
+    let target = pending_store_path();
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = target.with_extension("json.tmp");
+    if let Ok(json) = serde_json::to_string_pretty(store) {
+        if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp, &target).is_err() {
+                let _ = std::fs::write(&target, json.as_bytes());
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+}
+
+fn has_online_mobile(st: &AppState) -> bool {
+    st.device_views()
+        .iter()
+        .any(|d| d.online && d.device_type == "mobile")
+}
+
+fn sync_offers_to_pending_store(offers: &[SendOffer]) {
+    let mut ps = pending_store().lock().unwrap();
+    ps.offers = offers
+        .iter()
+        .map(|o| PersistedOffer {
+            id: o.id.clone(),
+            target_device_id: o.target_device_id.clone(),
+            target_name: o.target_name.clone(),
+            sender_name: o.sender_name.clone(),
+            total_size: o.total_size,
+            items: o
+                .items
+                .iter()
+                .map(|i| PersistedOfferItem {
+                    id: i.id.clone(),
+                    name: i.name.clone(),
+                    size: i.size,
+                    is_dir: i.is_dir,
+                    file_count: i.file_count,
+                    ext: i.ext.clone(),
+                    disk_path: i.disk_path.to_string_lossy().to_string(),
+                })
+                .collect(),
+            created_at: o.created_at,
+            delivered_to_phone: false,
+        })
+        .collect();
+    save_pending_store(&ps);
+}
+
+fn restore_pending_offers(st: &mut AppState) {
+    let persisted = {
+        let ps = pending_store().lock().unwrap();
+        ps.offers.clone()
+    };
+    let mut restored = Vec::new();
+    for o in persisted {
+        let items: Vec<OfferItem> = o
+            .items
+            .into_iter()
+            .filter(|i| Path::new(&i.disk_path).exists())
+            .map(|i| OfferItem {
+                id: i.id,
+                name: i.name,
+                size: i.size,
+                is_dir: i.is_dir,
+                file_count: i.file_count,
+                ext: i.ext,
+                disk_path: PathBuf::from(i.disk_path),
+            })
+            .collect();
+        if !items.is_empty() {
+            let total_size = items.iter().map(|i| i.size).sum();
+            restored.push(SendOffer {
+                id: o.id,
+                target_device_id: o.target_device_id,
+                target_name: o.target_name,
+                sender_name: o.sender_name,
+                total_size,
+                items,
+                created_at: o.created_at,
+            });
+        }
+    }
+    st.offers = restored;
+    sync_offers_to_pending_store(&st.offers);
+}
+
+fn mark_clip_undelivered(clip_id: &str) {
+    let mut ps = pending_store().lock().unwrap();
+    if !ps.undelivered_clip_ids.iter().any(|x| x == clip_id) {
+        ps.undelivered_clip_ids.insert(0, clip_id.to_string());
+        if ps.undelivered_clip_ids.len() > 80 {
+            ps.undelivered_clip_ids.truncate(80);
+        }
+        save_pending_store(&ps);
+    }
+}
+
+fn mark_clips_delivered(ids: Option<&[String]>) -> bool {
+    let mut ps = pending_store().lock().unwrap();
+    let before = ps.undelivered_clip_ids.len();
+    match ids {
+        Some(list) if !list.is_empty() => {
+            ps.undelivered_clip_ids
+                .retain(|id| !list.iter().any(|ack| ack == id));
+        }
+        _ => {
+            ps.undelivered_clip_ids.clear();
+        }
+    }
+    let changed = ps.undelivered_clip_ids.len() != before;
+    if changed {
+        save_pending_store(&ps);
+    }
+    changed
+}
+
+fn remove_clip_from_pending(clip_id: &str) {
+    let mut ps = pending_store().lock().unwrap();
+    let before = ps.undelivered_clip_ids.len();
+    ps.undelivered_clip_ids.retain(|id| id != clip_id);
+    if ps.undelivered_clip_ids.len() != before {
+        save_pending_store(&ps);
+    }
+}
+
+fn clear_pending_clips() {
+    let mut ps = pending_store().lock().unwrap();
+    if !ps.undelivered_clip_ids.is_empty() {
+        ps.undelivered_clip_ids.clear();
+        save_pending_store(&ps);
+    }
+}
+
+fn prune_pending_clips(clipboard: &[ClipboardItem]) {
+    let mut ps = pending_store().lock().unwrap();
+    let before = ps.undelivered_clip_ids.len();
+    ps.undelivered_clip_ids
+        .retain(|id| clipboard.iter().any(|c| &c.id == id));
+    if ps.undelivered_clip_ids.len() != before {
+        save_pending_store(&ps);
+    }
+}
+
+fn pending_clip_ids_snapshot() -> Vec<String> {
+    pending_store().lock().unwrap().undelivered_clip_ids.clone()
+}
+
+fn annotate_clipboard_item(item: &ClipboardItem, pending_ids: &[String]) -> serde_json::Value {
+    let mut v = serde_json::to_value(item).unwrap_or_else(|_| serde_json::json!({}));
+    let delivered = item.sender_type == "mobile" || !pending_ids.iter().any(|id| id == &item.id);
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert(
+            "delivered_to_phone".to_string(),
+            serde_json::Value::Bool(delivered),
+        );
+    }
+    v
+}
+
+fn annotate_clipboard_items(items: &[ClipboardItem], pending_ids: &[String]) -> serde_json::Value {
+    serde_json::Value::Array(
+        items
+            .iter()
+            .map(|i| annotate_clipboard_item(i, pending_ids))
+            .collect(),
+    )
+}
+
 pub fn spawn_server(
     state: SharedState,
     port: u16,
@@ -623,6 +845,11 @@ pub fn spawn_server(
     on_tray_toggle: Arc<dyn Fn(bool) + Send + Sync>,
     on_quit: Arc<dyn Fn() + Send + Sync>,
 ) {
+    {
+        let mut st = state.lock().unwrap();
+        restore_pending_offers(&mut st);
+        prune_pending_clips(&st.clipboard);
+    }
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -973,6 +1200,15 @@ self.addEventListener('fetch', (e) => {
             let synced_count = st.synced_photos.len();
             let ret_days = st.config.chat_media_retention_days;
             let vol_info = crate::audio::get_master_volume().ok();
+            let phone_online = has_online_mobile(&st);
+            let pending_clip_ids = pending_clip_ids_snapshot();
+            let annotated_clipboard = annotate_clipboard_items(&st.clipboard, &pending_clip_ids);
+            let pending_clip_count = st
+                .clipboard
+                .iter()
+                .filter(|c| c.sender_type != "mobile" && pending_clip_ids.iter().any(|id| id == &c.id))
+                .count();
+            let pending_to_phone_count = st.offers.len() + pending_clip_count;
             let resp = json_resp(
                 StatusCode::OK,
                 serde_json::json!({
@@ -1016,7 +1252,9 @@ self.addEventListener('fetch', (e) => {
                     "selection": if is_host { st.selection.clone() } else { Vec::new() },
                     "transfers": st.transfers,
                     "offers": st.offers,
-                    "clipboard": st.clipboard,
+                    "clipboard": annotated_clipboard,
+                    "phone_online": phone_online,
+                    "pending_to_phone_count": pending_to_phone_count,
                     "phone_notifications": st.phone_notifications,
                     "sms_messages": st.sms_messages,
                     "shutdown_at_ms": st.shutdown_at_ms,
@@ -1094,7 +1332,7 @@ self.addEventListener('fetch', (e) => {
         let phone_port: u16 = q.get("phone_port").and_then(|s| s.parse().ok()).unwrap_or(0);
         let is_client_device = !is_host && dev_id != state.lock().unwrap().config.pc_id;
 
-        let (needs_approval, rx) = {
+        let (needs_approval, rx, initial_pending_offers, initial_pending_clips) = {
             let mut st = state.lock().unwrap();
             if is_client_device {
                 // Silently register the device on SSE connect so opening both apps never spams approval popups.
@@ -1102,9 +1340,29 @@ self.addEventListener('fetch', (e) => {
                 st.upsert_connected_device(&dev_id, &dev_name, &dev_type, &remote.ip().to_string(), phone_port);
                 let devs = st.device_views();
                 st.emit_sse("devices_updated", serde_json::json!({ "devices": devs }));
-                (false, Some(st.sse_tx.subscribe()))
+                let matching_offers: Vec<SendOffer> = st
+                    .offers
+                    .iter()
+                    .filter(|o| {
+                        o.target_device_id
+                            .as_deref()
+                            .map(|t| t.is_empty() || t == dev_id)
+                            .unwrap_or(true)
+                    })
+                    .cloned()
+                    .collect();
+                let pending_ids = pending_clip_ids_snapshot();
+                let has_pending_clips = st.clipboard.iter().any(|c| {
+                    c.sender_type != "mobile" && pending_ids.iter().any(|id| id == &c.id)
+                });
+                let clips_payload = if has_pending_clips {
+                    Some(annotate_clipboard_items(&st.clipboard, &pending_ids))
+                } else {
+                    None
+                };
+                (false, Some(st.sse_tx.subscribe()), matching_offers, clips_payload)
             } else {
-                (false, Some(st.sse_tx.subscribe()))
+                (false, Some(st.sse_tx.subscribe()), Vec::new(), None)
             }
         };
         if needs_approval {
@@ -1132,6 +1390,26 @@ self.addEventListener('fetch', (e) => {
                     st.emit_sse("devices_updated", serde_json::json!({ "devices": devs }));
                 }
                 return;
+            }
+
+            // Immediately replay any persisted PC -> Phone offers and undelivered chat/clipboard items
+            for off in initial_pending_offers {
+                let payload = serde_json::json!({
+                    "event": "offer_created",
+                    "data": { "offer": off }
+                });
+                let sse_line = format!("data: {payload}\n\n");
+                if tx.send(Ok(Frame::data(Bytes::from(sse_line)))).await.is_err() {
+                    break;
+                }
+            }
+            if let Some(clips) = initial_pending_clips {
+                let payload = serde_json::json!({
+                    "event": "clipboard_updated",
+                    "data": { "items": clips }
+                });
+                let sse_line = format!("data: {payload}\n\n");
+                let _ = tx.send(Ok(Frame::data(Bytes::from(sse_line)))).await;
             }
 
             let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(15));
@@ -2122,6 +2400,7 @@ self.addEventListener('fetch', (e) => {
         if let Some(oid) = &b.offer_id {
             st.offers.retain(|o| o.id != *oid);
         }
+        sync_offers_to_pending_store(&st.offers);
         let offs = st.offers.clone();
         st.emit_sse("offers_updated", serde_json::json!({ "offers": offs }));
         st.emit_sse(
@@ -2750,14 +3029,15 @@ self.addEventListener('fetch', (e) => {
         } else {
             format!("{} items", offer.items.len())
         };
+        let phone_online = has_online_mobile(&st);
         st.push_transfer(TransferRecord {
             id: offer.id.clone(),
             direction: "send".to_string(),
             name: label,
             size: total_size,
-            received_bytes: total_size,
+            received_bytes: if phone_online { total_size } else { 0 },
             speed_bps: 0,
-            status: "done".to_string(),
+            status: if phone_online { "done".to_string() } else { "queued".to_string() },
             peer_name: target_name,
             saved_path: None,
             ts: now_ms(),
@@ -2767,10 +3047,25 @@ self.addEventListener('fetch', (e) => {
         if st.offers.len() > 20 {
             st.offers.truncate(20);
         }
+        sync_offers_to_pending_store(&st.offers);
         let transfers = st.transfers.clone();
         st.emit_sse("offer_created", serde_json::json!({ "offer": offer }));
         st.emit_sse("transfers_updated", serde_json::json!({ "transfers": transfers }));
-        return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true, "offer": offer })));
+        let status_text = if phone_online {
+            "Sending to phone"
+        } else {
+            "Queued for delivery when both devices are online"
+        };
+        return Ok(json_resp(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "offer": offer,
+                "phone_online": phone_online,
+                "queued_for_phone": !phone_online,
+                "status_text": status_text
+            }),
+        ));
     }
 
     if is_host && method == Method::POST && path == "/api/settings" {
@@ -3746,6 +4041,22 @@ self.addEventListener('fetch', (e) => {
         }
     }
 
+    if method == Method::POST && path == "/api/clipboard/delivered" {
+        #[derive(Deserialize, Default)]
+        struct Body {
+            ids: Option<Vec<String>>,
+        }
+        let b = read_json_body::<Body>(req).await.unwrap_or_default();
+        let changed = mark_clips_delivered(b.ids.as_deref());
+        if changed {
+            let st = state.lock().unwrap();
+            let pending_ids = pending_clip_ids_snapshot();
+            let items = annotate_clipboard_items(&st.clipboard, &pending_ids);
+            st.emit_sse("clipboard_updated", serde_json::json!({ "items": items }));
+        }
+        return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true, "changed": changed })));
+    }
+
     if method == Method::POST && path == "/api/clipboard/read" {
         #[derive(Deserialize)]
         struct Body {
@@ -3756,20 +4067,30 @@ self.addEventListener('fetch', (e) => {
         let now = now_ms();
         let mut st = state.lock().unwrap();
         let mut changed = false;
+        let mut ack_ids: Vec<String> = Vec::new();
         for item in st.clipboard.iter_mut() {
             if !item.read && item.sender_type != reader_type {
                 item.read = true;
                 item.read_ts = now;
                 changed = true;
             }
+            if reader_type == "mobile" && item.sender_type != "mobile" {
+                ack_ids.push(item.id.clone());
+            }
         }
-        if changed {
+        let deliv_changed = if reader_type == "mobile" && !ack_ids.is_empty() {
+            mark_clips_delivered(Some(&ack_ids))
+        } else {
+            false
+        };
+        if changed || deliv_changed {
             st.config.chat_history = st.clipboard.clone();
             st.save_config();
-            let items = st.clipboard.clone();
+            let pending_ids = pending_clip_ids_snapshot();
+            let items = annotate_clipboard_items(&st.clipboard, &pending_ids);
             st.emit_sse("clipboard_updated", serde_json::json!({ "items": items }));
         }
-        return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true, "changed": changed })));
+        return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true, "changed": changed || deliv_changed })));
     }
 
     if method == Method::POST && path == "/api/chat/cleanup" {
@@ -3914,7 +4235,8 @@ self.addEventListener('fetch', (e) => {
     // ---- Live Clipboard & Quick Text Sync ----
 
     if method == Method::GET && path == "/api/clipboard" {
-        let items = state.lock().unwrap().clipboard.clone();
+        let pending_ids = pending_clip_ids_snapshot();
+        let items = annotate_clipboard_items(&state.lock().unwrap().clipboard, &pending_ids);
         return Ok(json_resp(StatusCode::OK, serde_json::json!({ "items": items })));
     }
 
@@ -3961,8 +4283,16 @@ self.addEventListener('fetch', (e) => {
         }
         st.config.chat_history = st.clipboard.clone();
         st.save_config();
-        let items = st.clipboard.clone();
-        st.emit_sse("clipboard_updated", serde_json::json!({ "items": items, "latest": item }));
+        let phone_online = has_online_mobile(&st);
+        let from_pc = item.sender_type != "mobile";
+        if from_pc {
+            mark_clip_undelivered(&item.id);
+        }
+        prune_pending_clips(&st.clipboard);
+        let pending_ids = pending_clip_ids_snapshot();
+        let items = annotate_clipboard_items(&st.clipboard, &pending_ids);
+        let item_json = annotate_clipboard_item(&item, &pending_ids);
+        st.emit_sse("clipboard_updated", serde_json::json!({ "items": items, "latest": item_json }));
         let should_toast = item.sender_type != "pc";
         let toast_title = format!("DropLane • {}", item.sender_name);
         let toast_body = item.text.clone();
@@ -3970,7 +4300,22 @@ self.addEventListener('fetch', (e) => {
         if should_toast {
             win::show_windows_toast(&toast_title, &toast_body);
         }
-        return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true, "item": item })));
+        let queued_for_phone = from_pc && !phone_online;
+        let status_text = if queued_for_phone {
+            "Queued for delivery when both devices are online"
+        } else {
+            "Sent"
+        };
+        return Ok(json_resp(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "item": item_json,
+                "phone_online": phone_online,
+                "queued_for_phone": queued_for_phone,
+                "status_text": status_text
+            }),
+        ));
     }
 
     if is_host && method == Method::POST && path == "/api/clipboard/push-pc" {
@@ -4001,8 +4346,16 @@ self.addEventListener('fetch', (e) => {
         }
         st.config.chat_history = st.clipboard.clone();
         st.save_config();
-        let items = st.clipboard.clone();
-        st.emit_sse("clipboard_updated", serde_json::json!({ "items": items, "latest": item }));
+        let phone_online = has_online_mobile(&st);
+        let from_pc = item.sender_type != "mobile";
+        if from_pc {
+            mark_clip_undelivered(&item.id);
+        }
+        prune_pending_clips(&st.clipboard);
+        let pending_ids = pending_clip_ids_snapshot();
+        let items = annotate_clipboard_items(&st.clipboard, &pending_ids);
+        let item_json = annotate_clipboard_item(&item, &pending_ids);
+        st.emit_sse("clipboard_updated", serde_json::json!({ "items": items, "latest": item_json }));
         let should_toast = item.sender_type != "pc";
         let toast_title = format!("DropLane • {}", item.sender_name);
         let toast_body = item.text.clone();
@@ -4010,7 +4363,22 @@ self.addEventListener('fetch', (e) => {
         if should_toast {
             win::show_windows_toast(&toast_title, &toast_body);
         }
-        return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true, "item": item })));
+        let queued_for_phone = from_pc && !phone_online;
+        let status_text = if queued_for_phone {
+            "Queued for delivery when both devices are online"
+        } else {
+            "Sent"
+        };
+        return Ok(json_resp(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "item": item_json,
+                "phone_online": phone_online,
+                "queued_for_phone": queued_for_phone,
+                "status_text": status_text
+            }),
+        ));
     }
 
     if method == Method::POST && path == "/api/chat/media" {
@@ -4113,8 +4481,16 @@ self.addEventListener('fetch', (e) => {
         }
         st.config.chat_history = st.clipboard.clone();
         st.save_config();
-        let items = st.clipboard.clone();
-        st.emit_sse("clipboard_updated", serde_json::json!({ "items": items, "latest": item }));
+        let phone_online = has_online_mobile(&st);
+        let from_pc = item.sender_type != "mobile";
+        if from_pc {
+            mark_clip_undelivered(&item.id);
+        }
+        prune_pending_clips(&st.clipboard);
+        let pending_ids = pending_clip_ids_snapshot();
+        let items = annotate_clipboard_items(&st.clipboard, &pending_ids);
+        let item_json = annotate_clipboard_item(&item, &pending_ids);
+        st.emit_sse("clipboard_updated", serde_json::json!({ "items": items, "latest": item_json }));
         let mut saved_path: Option<String> = None;
         if q.get("autosave").map(|s| s.as_str()) == Some("1") {
             let target_dir = win::smart_dest_dir(Path::new(&st.config.save_dir), &clean_name, st.config.auto_sort_files);
@@ -4125,9 +4501,22 @@ self.addEventListener('fetch', (e) => {
                 }
             }
         }
+        let queued_for_phone = from_pc && !phone_online;
+        let status_text = if queued_for_phone {
+            "Queued for delivery when both devices are online"
+        } else {
+            "Sent"
+        };
         return Ok(json_resp(
             StatusCode::OK,
-            serde_json::json!({ "ok": true, "item": item, "saved_path": saved_path }),
+            serde_json::json!({
+                "ok": true,
+                "item": item_json,
+                "saved_path": saved_path,
+                "phone_online": phone_online,
+                "queued_for_phone": queued_for_phone,
+                "status_text": status_text
+            }),
         ));
     }
 
@@ -4232,6 +4621,7 @@ self.addEventListener('fetch', (e) => {
         st.clipboard.clear();
         st.config.chat_history.clear();
         st.save_config();
+        clear_pending_clips();
         st.emit_sse("clipboard_updated", serde_json::json!({ "items": [] }));
         return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true })));
     }
@@ -4251,7 +4641,9 @@ self.addEventListener('fetch', (e) => {
         st.clipboard.retain(|c| c.id != id);
         st.config.chat_history = st.clipboard.clone();
         st.save_config();
-        let items = st.clipboard.clone();
+        remove_clip_from_pending(id);
+        let pending_ids = pending_clip_ids_snapshot();
+        let items = annotate_clipboard_items(&st.clipboard, &pending_ids);
         st.emit_sse("clipboard_updated", serde_json::json!({ "items": items }));
         return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true })));
     }
@@ -4528,6 +4920,7 @@ self.addEventListener('fetch', (e) => {
     if method == Method::DELETE && path == "/api/offers" {
         let mut st = state.lock().unwrap();
         st.offers.clear();
+        sync_offers_to_pending_store(&st.offers);
         st.emit_sse("offers_updated", serde_json::json!({ "offers": [] }));
         return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true })));
     }
@@ -4536,6 +4929,19 @@ self.addEventListener('fetch', (e) => {
         let oid = path.trim_start_matches("/api/offers/");
         let mut st = state.lock().unwrap();
         st.offers.retain(|o| o.id != oid);
+        sync_offers_to_pending_store(&st.offers);
+        let mut tr_changed = false;
+        for tr in st.transfers.iter_mut() {
+            if tr.id == oid && tr.status == "queued" {
+                tr.status = "done".to_string();
+                tr.received_bytes = tr.size;
+                tr_changed = true;
+            }
+        }
+        if tr_changed {
+            let transfers = st.transfers.clone();
+            st.emit_sse("transfers_updated", serde_json::json!({ "transfers": transfers }));
+        }
         let offs = st.offers.clone();
         st.emit_sse("offers_updated", serde_json::json!({ "offers": offs }));
         return Ok(json_resp(StatusCode::OK, serde_json::json!({ "ok": true, "offers": offs })));
@@ -5225,7 +5631,9 @@ fn cleanup_old_chat_media(st: &mut AppState) -> usize {
     if st.clipboard.len() != before {
         st.config.chat_history = st.clipboard.clone();
         st.save_config();
-        let items = st.clipboard.clone();
+        prune_pending_clips(&st.clipboard);
+        let pending_ids = pending_clip_ids_snapshot();
+        let items = annotate_clipboard_items(&st.clipboard, &pending_ids);
         st.emit_sse("clipboard_updated", serde_json::json!({ "items": items }));
     }
     removed

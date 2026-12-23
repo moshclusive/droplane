@@ -6,6 +6,8 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentProviderOperation;
 import android.content.ContentResolver;
 import android.content.Context;
@@ -80,14 +82,24 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class DropLaneService extends Service {
     public static final String ACTION_STATE = "com.moshclusive.droplane.STATE";
     public static final String ACTION_TOAST = "com.moshclusive.droplane.TOAST";
     public static final String ACTION_STOP_AUDIO = "com.moshclusive.droplane.STOP_AUDIO";
+    public static final String ACTION_SEND_CLIP_URL = "com.moshclusive.droplane.ACTION_SEND_CLIP_URL";
     public static final String CH_ID = "droplane_bg";
     public static final String CH_AUDIO = "droplane_audio";
     public static final String CH_BATTERY = "droplane_battery";
+    public static final String CH_LINK_POPUP = "droplane_link_popup";
+    private static final int NOTIF_LINK_POPUP_ID = 205;
+    private static final String OUTBOX_FILE_NAME = "pending_outbox.json";
+    private static final String OUTBOX_FILES_DIR = "outbox_files";
+    private static final Object OUTBOX_LOCK = new Object();
+    private static final Pattern URL_PATTERN = Pattern.compile("https?://[^\\s<>\"'\\)]+");
     public static final int PHONE_SERVER_PORT = 4748;
     public static final int UDP_DISCOVER_PORT = 4749;
     public static final int UDP_PHONE_LISTEN_PORT = 4750;
@@ -134,11 +146,15 @@ public class DropLaneService extends Service {
     public static volatile String pcName = "";
     public static volatile boolean connected = false;
     public static volatile boolean waitingApproval = false;
+    public static volatile String lastError = "";
+    public static volatile long lastErrorTs = 0L;
     public static volatile String authToken = "";
     public static volatile String deviceId = "";
     public static volatile String deviceName = "";
     public static volatile boolean pausedReceive = false;
     public static volatile boolean autoOpenLinks = false;
+    public static volatile boolean detectCopiedLinks = true;
+    public static volatile String lastDetectedClip = "";
     public static volatile boolean isRinging = false;
     public static volatile long lastSeenChatTs = 0;
     public static volatile long shutdownAtMs = 0;
@@ -187,6 +203,10 @@ public class DropLaneService extends Service {
     private volatile boolean lastBattChg = false;
     private volatile long lastBattSentMs = 0;
     private final java.util.Set<Long> syncedPhotoIds = Collections.synchronizedSet(new java.util.HashSet<>());
+    private final java.util.Set<String> downloadedOfferIds = Collections.synchronizedSet(new java.util.HashSet<>());
+    private static final java.util.Set<String> ownClipTexts = Collections.synchronizedSet(new java.util.HashSet<>());
+    private ClipboardManager.OnPrimaryClipChangedListener clipListener;
+    private final AtomicBoolean outboxFlushing = new AtomicBoolean(false);
     private volatile int prevAlarmVolume = -1;
     private Thread speakerThread;
     private volatile AudioTrack activeAudioTrack;
@@ -214,6 +234,7 @@ public class DropLaneService extends Service {
         authToken = sp.getString("auth_token", "");
         pausedReceive = sp.getBoolean("paused_receive", false);
         autoOpenLinks = sp.getBoolean("auto_open_links", false);
+        detectCopiedLinks = sp.getBoolean("detect_copied_links", true);
         autoCameraSync = sp.getBoolean("auto_camera_sync", false);
         keepBgActive = sp.getBoolean("keep_bg_active", false);
         allowBrowseFiles = sp.getBoolean("allow_browse_files", true);
@@ -239,19 +260,36 @@ public class DropLaneService extends Service {
 
         if (pcUrl.isEmpty()) {
             ioPool.execute(this::discoverPcUdp);
-        } else if (keepBgActive && connected) {
-            acquireIdleAndMulticastLocks();
+        } else {
+            if (keepBgActive && connected) {
+                acquireIdleAndMulticastLocks();
+            }
+            flushOutboxNow();
         }
 
         registerBatteryWatcher();
         registerCameraWatcher();
         registerSmsWatcher();
+        if (detectCopiedLinks) {
+            registerClipboardWatcher();
+        }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP_AUDIO.equals(intent.getAction())) {
             stopPcSpeaker();
+            return START_STICKY;
+        }
+        if (intent != null && ACTION_SEND_CLIP_URL.equals(intent.getAction())) {
+            try {
+                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                if (nm != null) nm.cancel(NOTIF_LINK_POPUP_ID);
+            } catch (Exception ignored) {}
+            String url = intent.getStringExtra("clip_url");
+            if (url != null && !url.trim().isEmpty()) {
+                sendChatMessage(url.trim());
+            }
             return START_STICKY;
         }
         if (intent != null && intent.hasExtra("set_pc_url")) {
@@ -314,6 +352,7 @@ public class DropLaneService extends Service {
         try { if (batteryReceiver != null) unregisterReceiver(batteryReceiver); } catch (Exception ignored) {}
         try { if (cameraObserver != null) getContentResolver().unregisterContentObserver(cameraObserver); } catch (Exception ignored) {}
         try { if (smsObserver != null) getContentResolver().unregisterContentObserver(smsObserver); } catch (Exception ignored) {}
+        unregisterClipboardWatcher();
         releaseIdleAndMulticastLocks();
         releaseAudioLocks();
         releaseTransferLocks();
@@ -462,6 +501,89 @@ public class DropLaneService extends Service {
             c.setRequestProperty("x-droplane-token", authToken);
             c.setRequestProperty("x-droplane-key", authToken);
         }
+    }
+
+    private static void configureTimeouts(HttpURLConnection c, int connectMs, int readMs) {
+        if (c == null) return;
+        c.setConnectTimeout(connectMs);
+        c.setReadTimeout(readMs);
+    }
+
+    public static void recordError(String msg) {
+        if (msg == null || msg.trim().isEmpty()) return;
+        lastError = msg.trim();
+        lastErrorTs = System.currentTimeMillis();
+    }
+
+    public static void clearError() {
+        lastError = "";
+        lastErrorTs = 0L;
+    }
+
+    private static String describeHttpError(int code) {
+        if (code == 401 || code == 403) return "Auth failed (" + code + ")";
+        return "HTTP " + code;
+    }
+
+    private static String describeException(Exception e) {
+        if (e instanceof java.net.SocketTimeoutException) return "Timeout — PC unreachable";
+        if (e instanceof java.net.ConnectException
+                || e instanceof java.net.NoRouteToHostException
+                || e instanceof java.net.UnknownHostException) {
+            return "PC unreachable";
+        }
+        String m = e != null ? e.getMessage() : null;
+        return (m != null && !m.isEmpty()) ? m : "Network error";
+    }
+
+    private static boolean checkResponseOk(HttpURLConnection c) throws Exception {
+        int code = c.getResponseCode();
+        if (code >= 200 && code < 300) {
+            clearError();
+            return true;
+        }
+        recordError(describeHttpError(code));
+        return false;
+    }
+
+    public static String testConnection(Context ctx, String targetUrl, String devId, String token) {
+        String base = normalizeUrl(targetUrl);
+        if (base.isEmpty()) {
+            recordError("No PC configured");
+            return "No PC configured";
+        }
+        HttpURLConnection c = null;
+        long t0 = System.currentTimeMillis();
+        try {
+            c = (HttpURLConnection) new URL(base + "/api/info?device_id=" + enc(devId == null ? "" : devId)).openConnection();
+            configureTimeouts(c, 4000, 4000);
+            if (devId != null && !devId.isEmpty()) c.setRequestProperty("x-droplane-device-id", devId);
+            if (token != null && !token.isEmpty()) {
+                c.setRequestProperty("x-droplane-token", token);
+                c.setRequestProperty("x-droplane-key", token);
+            }
+            int code = c.getResponseCode();
+            long ms = Math.max(1L, System.currentTimeMillis() - t0);
+            if (code >= 200 && code < 300) {
+                clearError();
+                return "Connected (" + ms + " ms)";
+            }
+            String err = describeHttpError(code);
+            recordError(err);
+            return err;
+        } catch (Exception e) {
+            String err = describeException(e);
+            recordError(err);
+            return err;
+        } finally {
+            if (c != null) {
+                try { c.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    public String testConnectionNow() {
+        return testConnection(this, pcUrl, deviceId, authToken);
     }
 
     public static String categoryKeyForFile(String filename) {
@@ -827,6 +949,14 @@ public class DropLaneService extends Service {
         broadcastState(true);
     }
 
+    public void setDetectCopiedLinks(boolean enable) {
+        detectCopiedLinks = enable;
+        getSharedPreferences("droplane", MODE_PRIVATE).edit().putBoolean("detect_copied_links", enable).apply();
+        if (enable) registerClipboardWatcher();
+        else unregisterClipboardWatcher();
+        broadcastState(true);
+    }
+
     public void markChatRead() {
         long maxTs = lastSeenChatTs;
         synchronized (chatList) {
@@ -961,9 +1091,10 @@ public class DropLaneService extends Service {
 
     private void postLocationJson(double lat, double lon, float acc, boolean gpsEnabled) {
         if (pcUrl == null || pcUrl.isEmpty()) return;
+        HttpURLConnection c = null;
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/phone/location").openConnection();
-            c.setConnectTimeout(4000);
+            c = (HttpURLConnection) new URL(pcUrl + "/api/phone/location").openConnection();
+            configureTimeouts(c, 5000, 10000);
             c.setRequestMethod("POST");
             c.setDoOutput(true);
             c.setRequestProperty("Content-Type", "application/json");
@@ -978,8 +1109,12 @@ public class DropLaneService extends Service {
             try (OutputStream os = c.getOutputStream()) {
                 os.write(b.toString().getBytes(StandardCharsets.UTF_8));
             }
-            c.getResponseCode();
-        } catch (Exception ignored) {}
+            checkResponseOk(c);
+        } catch (Exception e) {
+            recordError(describeException(e));
+        } finally {
+            if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
+        }
     }
 
     private void runPhoneDiscoveryResponder() {
@@ -1143,14 +1278,14 @@ public class DropLaneService extends Service {
                     + "&type=mobile&phone_port=" + PHONE_SERVER_PORT
                     + (authToken.isEmpty() ? "" : "&key=" + enc(authToken) + "&token=" + enc(authToken));
                 HttpURLConnection conn = (HttpURLConnection) new URL(sseUrl).openConnection();
-                conn.setConnectTimeout(6000);
-                conn.setReadTimeout(45000);
+                configureTimeouts(conn, 6000, 45000);
                 conn.setRequestProperty("Accept", "text/event-stream");
                 applyAuth(conn);
                 activeSseConn = conn;
 
                 int sseCode = conn.getResponseCode();
                 if (sseCode == 200) {
+                    clearError();
                     backoffIdx = 0;
                     waitingApproval = false;
                     connected = true;
@@ -1170,6 +1305,7 @@ public class DropLaneService extends Service {
                     updateNotif("Connected • " + pcName);
                     broadcastState(true);
                     reportBatteryNow(true);
+                    flushOutboxNow();
                     BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
                     String line;
                     while (running && (line = br.readLine()) != null) {
@@ -1178,13 +1314,23 @@ public class DropLaneService extends Service {
                         }
                     }
                 } else if (sseCode == 403) {
+                    recordError(describeHttpError(sseCode));
                     waitingApproval = true;
                     connected = false;
                     releaseIdleAndMulticastLocks();
                     updateNotif("Waiting for PC approval...");
                     broadcastState(true);
+                } else {
+                    recordError(describeHttpError(sseCode));
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                recordError(describeException(e));
+            } finally {
+                if (activeSseConn != null) {
+                    try { activeSseConn.disconnect(); } catch (Exception ignored) {}
+                    activeSseConn = null;
+                }
+            }
             connected = false;
             releaseIdleAndMulticastLocks();
             updateNotif(waitingApproval ? "Waiting for PC approval..." : (pcUrl.isEmpty() ? "Ready to link PC" : "Reconnecting..."));
@@ -1196,12 +1342,14 @@ public class DropLaneService extends Service {
     }
 
     private void fetchInitialInfo(String base) {
+        HttpURLConnection c = null;
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(base + "/api/info?device_id=" + enc(deviceId)).openConnection();
-            c.setConnectTimeout(4000);
-            c.setReadTimeout(4000);
+            c = (HttpURLConnection) new URL(base + "/api/info?device_id=" + enc(deviceId)).openConnection();
+            configureTimeouts(c, 5000, 10000);
             applyAuth(c);
-            if (c.getResponseCode() == 200) {
+            int code = c.getResponseCode();
+            if (code == 200) {
+                clearError();
                 JSONObject info = new JSONObject(readAllText(c.getInputStream()));
                 String fetchedName = info.optString("device_name", "").trim();
                 if (!fetchedName.isEmpty() && !"Searching PC...".equals(fetchedName)) {
@@ -1227,6 +1375,7 @@ public class DropLaneService extends Service {
                 }
                 JSONArray clip = info.optJSONArray("clipboard");
                 if (clip != null) updateChatFromJson(clip, false);
+                flushOutboxNow();
                 ioPool.execute(this::syncAllSmsMessages);
                 JSONArray offs = info.optJSONArray("offers");
                 if (offs != null) {
@@ -1236,8 +1385,14 @@ public class DropLaneService extends Service {
                     }
                 }
                 broadcastState(true);
+            } else {
+                recordError(describeHttpError(code));
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            recordError(describeException(e));
+        } finally {
+            if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
+        }
     }
 
     public void refreshInfoNow() {
@@ -1314,10 +1469,22 @@ public class DropLaneService extends Service {
             next.add(ce);
         }
         String prevTopId = null;
+        JSONArray ackIds = new JSONArray();
         synchronized (chatList) {
             if (!chatList.isEmpty()) prevTopId = chatList.get(0).id;
             chatList.clear();
             chatList.addAll(next);
+        }
+        for (ChatEntry ce : next) {
+            if (ce.text != null && !ce.text.trim().isEmpty()) {
+                recordOwnClipText(ce.text);
+            }
+            if (!"mobile".equals(ce.senderType) && ce.id != null && !ce.id.isEmpty()) {
+                ackIds.put(ce.id);
+            }
+        }
+        if (ackIds.length() > 0 && pcUrl != null && !pcUrl.isEmpty()) {
+            ackClipboardDelivered(ackIds);
         }
         if (checkAutoOpen && !next.isEmpty()) {
             ChatEntry top = next.get(0);
@@ -1339,13 +1506,16 @@ public class DropLaneService extends Service {
 
     private synchronized void downloadOfferDirect(JSONObject off) {
         String offId = off.optString("id");
+        if (offId.isEmpty() || downloadedOfferIds.contains(offId)) return;
         String targetDev = off.optString("target_device_id", "");
         if (!targetDev.isEmpty() && deviceId != null && !deviceId.isEmpty() && !targetDev.equals(deviceId)) {
             return;
         }
         if (pausedReceive) {
+            HttpURLConnection rc = null;
             try {
-                HttpURLConnection rc = (HttpURLConnection) new URL(pcUrl + "/api/offer/reject").openConnection();
+                rc = (HttpURLConnection) new URL(pcUrl + "/api/offer/reject").openConnection();
+                configureTimeouts(rc, 5000, 10000);
                 rc.setRequestMethod("POST");
                 rc.setDoOutput(true);
                 applyAuth(rc);
@@ -1357,8 +1527,12 @@ public class DropLaneService extends Service {
                 try (OutputStream os = rc.getOutputStream()) {
                     os.write(b.toString().getBytes(StandardCharsets.UTF_8));
                 }
-                rc.getResponseCode();
-            } catch (Exception ignored) {}
+                checkResponseOk(rc);
+            } catch (Exception e) {
+                recordError(describeException(e));
+            } finally {
+                if (rc != null) { try { rc.disconnect(); } catch (Exception ignored) {} }
+            }
             sendToast("Blocked transfer (Receiving paused)");
             return;
         }
@@ -1368,6 +1542,7 @@ public class DropLaneService extends Service {
         File dlRoot = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DropLane");
         if (!dlRoot.exists()) dlRoot.mkdirs();
 
+        boolean allOk = true;
         acquireTransferLocks();
         try {
         for (int i = 0; i < items.length(); i++) {
@@ -1476,6 +1651,7 @@ public class DropLaneService extends Service {
                 sendToast("Saved: " + savedDisplay);
             } catch (Exception e) {
                 row.status = "error";
+                allOk = false;
             }
             broadcastState(true);
         }
@@ -1483,12 +1659,21 @@ public class DropLaneService extends Service {
             releaseTransferLocks();
         }
 
-        try {
-            HttpURLConnection dc = (HttpURLConnection) new URL(pcUrl + "/api/offers/" + enc(offId)).openConnection();
-            dc.setRequestMethod("DELETE");
-            applyAuth(dc);
-            dc.getResponseCode();
-        } catch (Exception ignored) {}
+        if (allOk) {
+            downloadedOfferIds.add(offId);
+            HttpURLConnection dc = null;
+            try {
+                dc = (HttpURLConnection) new URL(pcUrl + "/api/offers/" + enc(offId)).openConnection();
+                configureTimeouts(dc, 5000, 10000);
+                dc.setRequestMethod("DELETE");
+                applyAuth(dc);
+                checkResponseOk(dc);
+            } catch (Exception e) {
+                recordError(describeException(e));
+            } finally {
+                if (dc != null) { try { dc.disconnect(); } catch (Exception ignored) {} }
+            }
+        }
     }
 
     public void enqueueUris(List<Uri> uris) {
@@ -1502,7 +1687,7 @@ public class DropLaneService extends Service {
                 UploadJob job = uploadQueue.take();
                 acquireTransferLocks();
                 try {
-                    streamUploadUri(job.uri, job.autoPhoto);
+                    streamUploadUri(job.uri, null, null, job.autoPhoto, false);
                 } finally {
                     releaseTransferLocks();
                 }
@@ -1609,46 +1794,65 @@ public class DropLaneService extends Service {
         return name;
     }
 
-    private void streamUploadUri(Uri uri, boolean autoPhoto) {
-        if (pcUrl == null || pcUrl.isEmpty()) {
-            sendToast("Connect to PC first");
-            return;
+    private boolean streamUploadUri(Uri uri, File localFile, String nameOverride, boolean autoPhoto, boolean fromOutbox) {
+        if (pcUrl == null || pcUrl.trim().isEmpty()) {
+            if (!fromOutbox && !autoPhoto && uri != null) {
+                savePendingFileUri(this, uri, nameOverride);
+                sendToast("PC offline — saved to send later");
+                broadcastState(true);
+            }
+            return false;
         }
         ContentResolver cr = getContentResolver();
-        String name = resolveDisplayName(cr, uri, "file_" + System.currentTimeMillis());
+        String name = (nameOverride != null && !nameOverride.trim().isEmpty())
+            ? nameOverride.trim()
+            : (localFile != null ? localFile.getName() : resolveDisplayName(cr, uri, "file_" + System.currentTimeMillis()));
         long size = -1;
         String mimeType = null;
-        try { mimeType = cr.getType(uri); } catch (Exception ignored) {}
-        try (Cursor c = cr.query(uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
-            if (c != null && c.moveToFirst()) {
-                int si = c.getColumnIndex(OpenableColumns.SIZE);
-                if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
+        if (localFile != null && localFile.isFile()) {
+            size = localFile.length();
+            int dot = name.lastIndexOf('.');
+            if (dot >= 0 && dot + 1 < name.length()) {
+                mimeType = android.webkit.MimeTypeMap.getSingleton()
+                    .getMimeTypeFromExtension(name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT));
             }
-        } catch (Exception ignored) {}
+        } else if (uri != null) {
+            try { mimeType = cr.getType(uri); } catch (Exception ignored) {}
+            try (Cursor c = cr.query(uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    int si = c.getColumnIndex(OpenableColumns.SIZE);
+                    if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
+                }
+            } catch (Exception ignored) {}
+        }
 
         TransferEntry entry = new TransferEntry();
         entry.id = UUID.randomUUID().toString();
         entry.name = name;
         entry.size = Math.max(0, size);
-        entry.localPath = uri.toString();
+        entry.localPath = localFile != null ? localFile.getAbsolutePath() : (uri != null ? uri.toString() : "");
         entry.status = "active";
         synchronized (sendList) { sendList.add(0, entry); }
         broadcastState(true);
 
+        boolean ok = false;
+        boolean shouldQueue = false;
         try {
             long resumeOffset = 0;
             if (size >= 0) {
                 String chkUrl = pcUrl + "/api/upload/check?rel=" + enc(name) + "&size=" + size
                     + "&device_id=" + enc(deviceId) + "&sender=" + enc(deviceName);
                 HttpURLConnection chk = (HttpURLConnection) new URL(chkUrl).openConnection();
-                chk.setConnectTimeout(4000);
+                configureTimeouts(chk, 5000, 10000);
                 applyAuth(chk);
                 int chkCode = chk.getResponseCode();
                 if (chkCode == 403) {
+                    recordError(describeHttpError(chkCode));
                     entry.status = "blocked";
                     sendToast("Permission not granted");
                     broadcastState(true);
-                    return;
+                    chk.disconnect();
+                    return true;
                 }
                 if (chkCode == 200) {
                     JSONObject crJson = new JSONObject(readAllText(chk.getInputStream()));
@@ -1656,21 +1860,33 @@ public class DropLaneService extends Service {
                         entry.status = "skipped";
                         entry.loaded = entry.size;
                         broadcastState(true);
-                        return;
+                        chk.disconnect();
+                        return true;
                     }
+                } else {
+                    recordError(describeHttpError(chkCode));
                 }
+                chk.disconnect();
+                HttpURLConnection offC = null;
                 try {
-                    HttpURLConnection offC = (HttpURLConnection) new URL(pcUrl + "/api/upload/offset?rel=" + enc(name) + "&size=" + size).openConnection();
-                    offC.setConnectTimeout(3000);
+                    offC = (HttpURLConnection) new URL(pcUrl + "/api/upload/offset?rel=" + enc(name) + "&size=" + size).openConnection();
+                    configureTimeouts(offC, 5000, 10000);
                     applyAuth(offC);
-                    if (offC.getResponseCode() == 200) {
+                    int offCode = offC.getResponseCode();
+                    if (offCode == 200) {
                         long off = new JSONObject(readAllText(offC.getInputStream())).optLong("offset", 0);
                         if (off > 0 && off < size) {
                             resumeOffset = off;
                             entry.loaded = resumeOffset;
                         }
+                    } else {
+                        recordError(describeHttpError(offCode));
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    recordError(describeException(e));
+                } finally {
+                    if (offC != null) { try { offC.disconnect(); } catch (Exception ignored) {} }
+                }
             }
 
             String upUrl = pcUrl + "/api/upload/stream?name=" + enc(name) + "&rel=" + enc(name)
@@ -1690,7 +1906,10 @@ public class DropLaneService extends Service {
             long t0 = System.currentTimeMillis();
             long sent = resumeOffset;
             byte[] buf = new byte[256 * 1024];
-            try (InputStream is = cr.openInputStream(uri); OutputStream os = conn.getOutputStream()) {
+            InputStream rawIs = (localFile != null && localFile.isFile())
+                ? new FileInputStream(localFile)
+                : cr.openInputStream(uri);
+            try (InputStream is = rawIs; OutputStream os = conn.getOutputStream()) {
                 if (is != null && resumeOffset > 0) {
                     long toSkip = resumeOffset;
                     while (toSkip > 0) {
@@ -1715,55 +1934,466 @@ public class DropLaneService extends Service {
             }
 
             int code = conn.getResponseCode();
+            conn.disconnect();
             if (code == 403) {
+                recordError(describeHttpError(code));
                 entry.status = "blocked";
                 sendToast("Permission not granted");
+                ok = true;
             } else if (code >= 200 && code < 300) {
+                clearError();
                 entry.status = "done";
                 entry.loaded = entry.size > 0 ? entry.size : sent;
+                ok = true;
             } else {
+                recordError(describeHttpError(code));
                 entry.status = "error";
+                shouldQueue = true;
             }
         } catch (Exception e) {
+            recordError(describeException(e));
             entry.status = "error";
+            shouldQueue = true;
+        }
+        if (shouldQueue && !fromOutbox && !autoPhoto && uri != null) {
+            savePendingFileUri(this, uri, name);
+            sendToast("PC offline — saved to send later");
         }
         broadcastState(true);
+        return ok;
     }
 
     public void sendChatMessage(String text) {
-        if (text == null || text.trim().isEmpty() || pcUrl.isEmpty()) return;
+        if (text == null || text.trim().isEmpty()) return;
         final String cleanText = text.replace("\r\n", "\n").replace("\r", "\n");
+        recordOwnClipText(cleanText);
         ioPool.execute(() -> {
+            if (postChatTextToPc(cleanText)) {
+                sendToast("Sent to PC");
+            } else {
+                savePendingText(this, cleanText);
+                sendToast("PC offline — saved to send later");
+                broadcastState(true);
+            }
+        });
+    }
+
+    private boolean postChatTextToPc(String cleanText) {
+        String base = pcUrl;
+        if (base == null || base.trim().isEmpty()) {
+            recordError("No PC configured");
+            return false;
+        }
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(base + "/api/clipboard").openConnection();
+            configureTimeouts(c, 5000, 10000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            applyAuth(c);
+            JSONObject body = new JSONObject();
+            body.put("text", cleanText);
+            body.put("sender_name", deviceName);
+            body.put("sender_type", "mobile");
+            try (OutputStream os = c.getOutputStream()) {
+                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            return checkResponseOk(c);
+        } catch (Exception e) {
+            recordError(describeException(e));
+            return false;
+        } finally {
+            if (c != null) {
+                try { c.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private void ackClipboardDelivered(JSONArray ids) {
+        ioPool.execute(() -> {
+            String base = pcUrl;
+            if (base == null || base.trim().isEmpty()) return;
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/clipboard").openConnection();
+                c = (HttpURLConnection) new URL(base + "/api/clipboard/delivered").openConnection();
+                configureTimeouts(c, 5000, 10000);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
                 applyAuth(c);
                 JSONObject body = new JSONObject();
-                body.put("text", cleanText);
-                body.put("sender_name", deviceName);
-                body.put("sender_type", "mobile");
+                body.put("ids", ids);
                 try (OutputStream os = c.getOutputStream()) {
                     os.write(body.toString().getBytes(StandardCharsets.UTF_8));
                 }
-                c.getResponseCode();
-            } catch (Exception ignored) {}
+                checkResponseOk(c);
+            } catch (Exception e) {
+                recordError(describeException(e));
+            } finally {
+                if (c != null) {
+                    try { c.disconnect(); } catch (Exception ignored) {}
+                }
+            }
         });
+    }
+
+    // ---- Persistent Phone -> PC Offline Outbox ----
+
+    private static File outboxFile(Context ctx) {
+        return new File(ctx.getFilesDir(), OUTBOX_FILE_NAME);
+    }
+
+    private static File outboxFilesDir(Context ctx) {
+        File d = new File(ctx.getFilesDir(), OUTBOX_FILES_DIR);
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private static JSONArray readOutboxArrayLocked(Context ctx) {
+        File f = outboxFile(ctx);
+        if (!f.isFile()) return new JSONArray();
+        try (FileInputStream fis = new FileInputStream(f)) {
+            String s = readAllText(fis);
+            if (s != null && !s.trim().isEmpty()) return new JSONArray(s);
+        } catch (Exception ignored) {}
+        return new JSONArray();
+    }
+
+    private static void writeOutboxArrayLocked(Context ctx, JSONArray arr) {
+        File target = outboxFile(ctx);
+        File tmp = new File(ctx.getFilesDir(), OUTBOX_FILE_NAME + ".tmp");
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            fos.write(arr.toString().getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+        } catch (Exception ignored) {
+            return;
+        }
+        if (!tmp.renameTo(target)) {
+            try (FileOutputStream fos = new FileOutputStream(target)) {
+                fos.write(arr.toString().getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            } catch (Exception ignored) {}
+            try { tmp.delete(); } catch (Exception ignored) {}
+        }
+    }
+
+    public static void savePendingText(Context ctx, String text) {
+        if (ctx == null || text == null || text.trim().isEmpty()) return;
+        String cleanText = text.replace("\r\n", "\n").replace("\r", "\n");
+        recordOwnClipText(cleanText);
+        synchronized (OUTBOX_LOCK) {
+            try {
+                JSONArray arr = readOutboxArrayLocked(ctx);
+                JSONObject item = new JSONObject();
+                item.put("id", "txt-" + UUID.randomUUID().toString());
+                item.put("type", "text");
+                item.put("text", cleanText);
+                item.put("created_at", System.currentTimeMillis());
+                arr.put(item);
+                writeOutboxArrayLocked(ctx, arr);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    public static void savePendingFileUri(Context ctx, Uri uri, String nameOverride) {
+        if (ctx == null || uri == null) return;
+        String id = "file-" + UUID.randomUUID().toString();
+        String name = (nameOverride != null && !nameOverride.trim().isEmpty()) ? nameOverride.trim() : null;
+        ContentResolver cr = ctx.getContentResolver();
+        long size = -1;
+        try (Cursor c = cr.query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                if (name == null) {
+                    int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                    if (ni >= 0 && !c.isNull(ni)) {
+                        String dn = c.getString(ni);
+                        if (dn != null && !dn.trim().isEmpty()) name = dn.trim();
+                    }
+                }
+                int si = c.getColumnIndex(OpenableColumns.SIZE);
+                if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
+            }
+        } catch (Exception ignored) {}
+        if (name == null || name.isEmpty()) {
+            String seg = uri.getLastPathSegment();
+            name = (seg != null && !seg.trim().isEmpty()) ? seg.replaceAll("[^A-Za-z0-9._-]", "_") : ("file_" + System.currentTimeMillis());
+        }
+
+        String savedPath = "";
+        if ("file".equalsIgnoreCase(uri.getScheme()) && uri.getPath() != null) {
+            savedPath = uri.getPath();
+        } else if (size <= 50L * 1024 * 1024) {
+            String safeName = name.replaceAll("[^A-Za-z0-9._-]", "_");
+            File dest = new File(outboxFilesDir(ctx), id + "_" + safeName);
+            try (InputStream is = cr.openInputStream(uri); FileOutputStream fos = new FileOutputStream(dest)) {
+                if (is != null) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = is.read(buf)) > 0) fos.write(buf, 0, n);
+                    fos.flush();
+                    savedPath = dest.getAbsolutePath();
+                } else {
+                    dest.delete();
+                }
+            } catch (Exception e) {
+                try { dest.delete(); } catch (Exception ignored) {}
+            }
+        }
+        if (savedPath.isEmpty()) {
+            try {
+                cr.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) {}
+        }
+
+        synchronized (OUTBOX_LOCK) {
+            try {
+                JSONArray arr = readOutboxArrayLocked(ctx);
+                JSONObject item = new JSONObject();
+                item.put("id", id);
+                item.put("type", "file");
+                item.put("path", savedPath);
+                item.put("uri", uri.toString());
+                item.put("name", name);
+                item.put("created_at", System.currentTimeMillis());
+                arr.put(item);
+                writeOutboxArrayLocked(ctx, arr);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    public static int getPendingOutboxCount(Context ctx) {
+        if (ctx == null) return 0;
+        synchronized (OUTBOX_LOCK) {
+            return readOutboxArrayLocked(ctx).length();
+        }
+    }
+
+    public int getPendingOutboxCount() {
+        return getPendingOutboxCount(this);
+    }
+
+    private static void removeOutboxItemById(Context ctx, String id) {
+        if (id == null || id.isEmpty()) return;
+        synchronized (OUTBOX_LOCK) {
+            JSONArray arr = readOutboxArrayLocked(ctx);
+            JSONArray next = new JSONArray();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o != null && id.equals(o.optString("id"))) continue;
+                if (o != null) next.put(o);
+            }
+            writeOutboxArrayLocked(ctx, next);
+        }
+    }
+
+    public void flushOutboxNow() {
+        if (pcUrl == null || pcUrl.trim().isEmpty()) return;
+        if (!outboxFlushing.compareAndSet(false, true)) return;
+        ioPool.execute(() -> {
+            int sentCount = 0;
+            try {
+                while (running) {
+                    String base = pcUrl;
+                    if (base == null || base.trim().isEmpty()) break;
+                    JSONObject head = null;
+                    synchronized (OUTBOX_LOCK) {
+                        JSONArray arr = readOutboxArrayLocked(this);
+                        if (arr.length() > 0) head = arr.optJSONObject(0);
+                    }
+                    if (head == null) break;
+                    String id = head.optString("id");
+                    String type = head.optString("type", "text");
+                    boolean ok = false;
+                    if ("file".equals(type)) {
+                        String path = head.optString("path", "");
+                        String uriStr = head.optString("uri", "");
+                        String name = head.optString("name", "");
+                        File f = (!path.isEmpty() && new File(path).isFile()) ? new File(path) : null;
+                        Uri u = !uriStr.isEmpty() ? Uri.parse(uriStr) : (f != null ? Uri.fromFile(f) : null);
+                        if (f == null && u == null) {
+                            removeOutboxItemById(this, id);
+                            continue;
+                        }
+                        acquireTransferLocks();
+                        try {
+                            ok = streamUploadUri(u, f, name, false, true);
+                        } finally {
+                            releaseTransferLocks();
+                        }
+                        if (ok && f != null) {
+                            try {
+                                File dir = outboxFilesDir(this);
+                                if (f.getCanonicalPath().startsWith(dir.getCanonicalPath())) {
+                                    f.delete();
+                                }
+                            } catch (Exception ignored) {}
+                        }
+                    } else {
+                        String txt = head.optString("text", "");
+                        if (txt.trim().isEmpty()) {
+                            removeOutboxItemById(this, id);
+                            continue;
+                        }
+                        ok = postChatTextToPc(txt);
+                    }
+                    if (ok) {
+                        removeOutboxItemById(this, id);
+                        sentCount++;
+                        broadcastState(true);
+                    } else {
+                        break;
+                    }
+                }
+                if (sentCount > 0) {
+                    sendToast("Sent " + sentCount + " queued item(s) to PC");
+                }
+            } finally {
+                outboxFlushing.set(false);
+                broadcastState(true);
+            }
+        });
+    }
+
+    // ---- Copied-Link Popup Notification ----
+
+    public static String extractFirstUrl(String text) {
+        if (text == null) return null;
+        Matcher m = URL_PATTERN.matcher(text);
+        if (!m.find()) return null;
+        String url = m.group().trim();
+        while (url.length() > 8 && (url.endsWith(".") || url.endsWith(",") || url.endsWith(";") || url.endsWith("!") || url.endsWith("?"))) {
+            url = url.substring(0, url.length() - 1);
+        }
+        return (url.startsWith("http://") || url.startsWith("https://")) ? url : null;
+    }
+
+    public static String shortUrlPreview(String url) {
+        if (url == null) return "";
+        try {
+            URL u = new URL(url);
+            String host = u.getHost();
+            String path = u.getPath();
+            String s = (host != null ? host : "") + (path != null && !path.equals("/") ? path : "");
+            if (s.length() > 54) s = s.substring(0, 51) + "...";
+            return s.isEmpty() ? url : s;
+        } catch (Exception e) {
+            return url.length() > 54 ? url.substring(0, 51) + "..." : url;
+        }
+    }
+
+    public static void recordOwnClipText(String text) {
+        if (text == null) return;
+        String t = text.trim();
+        if (t.isEmpty()) return;
+        if (ownClipTexts.size() > 120) ownClipTexts.clear();
+        ownClipTexts.add(t);
+        String u = extractFirstUrl(t);
+        if (u != null) ownClipTexts.add(u);
+    }
+
+    public static boolean isOwnClipText(String url) {
+        if (url == null || url.trim().isEmpty()) return false;
+        String u = url.trim();
+        if (ownClipTexts.contains(u)) return true;
+        synchronized (chatList) {
+            for (ChatEntry ce : chatList) {
+                if (ce.text == null) continue;
+                String ct = ce.text.trim();
+                if (u.equals(ct)) return true;
+                String cu = extractFirstUrl(ct);
+                if (u.equals(cu)) return true;
+            }
+        }
+        return false;
+    }
+
+    private void registerClipboardWatcher() {
+        if (clipListener != null) return;
+        try {
+            final ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null) return;
+            clipListener = () -> {
+                if (!detectCopiedLinks) return;
+                try {
+                    if (!cm.hasPrimaryClip()) return;
+                    ClipData cd = cm.getPrimaryClip();
+                    if (cd == null || cd.getItemCount() <= 0) return;
+                    CharSequence raw = cd.getItemAt(0).coerceToText(DropLaneService.this);
+                    if (raw == null) return;
+                    String url = extractFirstUrl(raw.toString());
+                    if (url == null || url.equals(lastDetectedClip) || isOwnClipText(url)) return;
+                    lastDetectedClip = url;
+                    showLinkPopupNotif(url);
+                } catch (Exception ignored) {}
+            };
+            cm.addPrimaryClipChangedListener(clipListener);
+        } catch (Exception ignored) {}
+    }
+
+    private void unregisterClipboardWatcher() {
+        if (clipListener == null) return;
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) cm.removePrimaryClipChangedListener(clipListener);
+        } catch (Exception ignored) {}
+        clipListener = null;
+    }
+
+    private void showLinkPopupNotif(String url) {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel ch = new NotificationChannel(CH_LINK_POPUP, "Copied Link Popup", NotificationManager.IMPORTANCE_HIGH);
+                ch.setDescription("Quick Send to PC action when you copy a URL");
+                ch.enableVibration(true);
+                ch.setShowBadge(false);
+                ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                nm.createNotificationChannel(ch);
+            }
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+            Intent sendIntent = new Intent(this, DropLaneService.class);
+            sendIntent.setAction(ACTION_SEND_CLIP_URL);
+            sendIntent.putExtra("clip_url", url);
+            PendingIntent sendPi = PendingIntent.getService(this, NOTIF_LINK_POPUP_ID, sendIntent, piFlags);
+
+            Intent openIntent = new Intent(this, MainActivity.class);
+            openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            PendingIntent openPi = PendingIntent.getActivity(this, NOTIF_LINK_POPUP_ID + 1, openIntent, piFlags);
+
+            String preview = shortUrlPreview(url);
+            Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(this, CH_LINK_POPUP)
+                : new Notification.Builder(this);
+            b.setSmallIcon(R.drawable.ic_notif)
+                .setColor(0xFF0094C6)
+                .setContentTitle("Link copied — Send to PC?")
+                .setContentText(preview)
+                .setStyle(new Notification.BigTextStyle().bigText(preview))
+                .setContentIntent(openPi)
+                .setAutoCancel(true)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setDefaults(Notification.DEFAULT_ALL)
+                .setPriority(Notification.PRIORITY_HIGH)
+                .setCategory(Notification.CATEGORY_RECOMMENDATION)
+                .addAction(android.R.drawable.ic_menu_send, "Send to PC", sendPi);
+            nm.notify(NOTIF_LINK_POPUP_ID, b.build());
+        } catch (Exception ignored) {}
     }
 
     public void sendChatVoiceNote(File f) {
         if (f == null || f.length() <= 0 || pcUrl.isEmpty()) return;
         final File voice = f;
         ioPool.execute(() -> {
+            HttpURLConnection conn = null;
             try {
                 sendToast("Sending voice note...");
                 String name = voice.getName();
                 String u = pcUrl + "/api/chat/media?name=" + enc(name)
                     + "&kind=audio&autosave=1&sender_name=" + enc(deviceName) + "&sender_type=mobile";
-                HttpURLConnection conn = (HttpURLConnection) new URL(u).openConnection();
-                conn.setConnectTimeout(8000);
-                conn.setReadTimeout(30000);
+                conn = (HttpURLConnection) new URL(u).openConnection();
+                configureTimeouts(conn, 8000, 30000);
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
                 conn.setChunkedStreamingMode(65536);
@@ -1774,12 +2404,13 @@ public class DropLaneService extends Service {
                     while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
                     os.flush();
                 }
-                int code = conn.getResponseCode();
-                if (code >= 400) sendToast("Voice note failed");
-                else sendToast("Voice note sent & saved on PC");
+                if (checkResponseOk(conn)) sendToast("Voice note sent & saved on PC");
+                else sendToast("Voice note failed: " + lastError);
             } catch (Exception e) {
+                recordError(describeException(e));
                 sendToast("Voice note failed");
             } finally {
+                if (conn != null) { try { conn.disconnect(); } catch (Exception ignored) {} }
                 try { voice.delete(); } catch (Exception ignored) {}
             }
         });
@@ -1788,6 +2419,7 @@ public class DropLaneService extends Service {
     public void sendChatFileUri(Uri uri) {
         if (uri == null || pcUrl.isEmpty()) return;
         ioPool.execute(() -> {
+            HttpURLConnection conn = null;
             try {
                 ContentResolver cr = getContentResolver();
                 String name = resolveDisplayName(cr, uri, "File_" + System.currentTimeMillis());
@@ -1796,7 +2428,8 @@ public class DropLaneService extends Service {
                 sendToast("Sending " + name + "...");
                 String u = pcUrl + "/api/chat/media?name=" + enc(name)
                     + "&sender_name=" + enc(deviceName) + "&sender_type=mobile";
-                HttpURLConnection conn = (HttpURLConnection) new URL(u).openConnection();
+                conn = (HttpURLConnection) new URL(u).openConnection();
+                configureTimeouts(conn, 8000, 60000);
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
                 conn.setChunkedStreamingMode(65536);
@@ -1808,10 +2441,12 @@ public class DropLaneService extends Service {
                     while (is != null && (n = is.read(buf)) > 0) os.write(buf, 0, n);
                     os.flush();
                 }
-                int code = conn.getResponseCode();
-                if (code >= 400) sendToast("Chat file failed");
+                if (!checkResponseOk(conn)) sendToast("Chat file failed: " + lastError);
             } catch (Exception e) {
+                recordError(describeException(e));
                 sendToast("Chat file failed");
+            } finally {
+                if (conn != null) { try { conn.disconnect(); } catch (Exception ignored) {} }
             }
         });
     }
@@ -1819,36 +2454,54 @@ public class DropLaneService extends Service {
     public void togglePinChat(String id) {
         if (pcUrl.isEmpty() || id == null) return;
         ioPool.execute(() -> {
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/clipboard/" + enc(id) + "/pin").openConnection();
+                c = (HttpURLConnection) new URL(pcUrl + "/api/clipboard/" + enc(id) + "/pin").openConnection();
+                configureTimeouts(c, 5000, 10000);
                 c.setRequestMethod("POST");
                 applyAuth(c);
-                c.getResponseCode();
-            } catch (Exception ignored) {}
+                if (!checkResponseOk(c)) sendToast("Pin failed: " + lastError);
+            } catch (Exception e) {
+                recordError(describeException(e));
+            } finally {
+                if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
+            }
         });
     }
 
     public void deleteChatMessage(String id) {
         if (pcUrl.isEmpty() || id == null) return;
         ioPool.execute(() -> {
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/clipboard/" + enc(id)).openConnection();
+                c = (HttpURLConnection) new URL(pcUrl + "/api/clipboard/" + enc(id)).openConnection();
+                configureTimeouts(c, 5000, 10000);
                 c.setRequestMethod("DELETE");
                 applyAuth(c);
-                c.getResponseCode();
-            } catch (Exception ignored) {}
+                if (!checkResponseOk(c)) sendToast("Delete failed: " + lastError);
+            } catch (Exception e) {
+                recordError(describeException(e));
+            } finally {
+                if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
+            }
         });
     }
 
     public void clearAllChat() {
         if (pcUrl.isEmpty()) return;
         ioPool.execute(() -> {
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/clipboard").openConnection();
+                c = (HttpURLConnection) new URL(pcUrl + "/api/clipboard").openConnection();
+                configureTimeouts(c, 5000, 10000);
                 c.setRequestMethod("DELETE");
                 applyAuth(c);
-                c.getResponseCode();
-            } catch (Exception ignored) {}
+                if (!checkResponseOk(c)) sendToast("Clear chat failed: " + lastError);
+            } catch (Exception e) {
+                recordError(describeException(e));
+            } finally {
+                if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
+            }
         });
     }
 
@@ -1886,10 +2539,10 @@ public class DropLaneService extends Service {
         final String fTok = tok == null ? "" : tok;
         final String fDevId = devId == null ? "" : devId;
         new Thread(() -> {
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(fBase + "/api/phone/notification").openConnection();
-                c.setConnectTimeout(3000);
-                c.setReadTimeout(3000);
+                c = (HttpURLConnection) new URL(fBase + "/api/phone/notification").openConnection();
+                configureTimeouts(c, 5000, 10000);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
@@ -1903,18 +2556,22 @@ public class DropLaneService extends Service {
                 try (OutputStream os = c.getOutputStream()) {
                     os.write(b.toString().getBytes(StandardCharsets.UTF_8));
                 }
-                c.getResponseCode();
-            } catch (Exception ignored) {}
+                checkResponseOk(c);
+            } catch (Exception e) {
+                recordError(describeException(e));
+            } finally {
+                if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
+            }
         }, "DropLaneNotifPost").start();
     }
 
     public void savePhoneSettings(String saveDir, JSONArray rules) {
         if (pcUrl == null || pcUrl.isEmpty()) { sendToast("Connect to PC first"); return; }
         ioPool.execute(() -> {
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/phone/settings").openConnection();
-                c.setConnectTimeout(5000);
-                c.setReadTimeout(8000);
+                c = (HttpURLConnection) new URL(pcUrl + "/api/phone/settings").openConnection();
+                configureTimeouts(c, 5000, 10000);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
@@ -1929,8 +2586,10 @@ public class DropLaneService extends Service {
                 InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
                 JSONObject resp = new JSONObject(readAllText(is));
                 if (code >= 400 || !resp.optBoolean("ok", false)) {
+                    recordError(describeHttpError(code));
                     sendToast(resp.optString("error", "Could not save settings"));
                 } else {
+                    clearError();
                     if (resp.has("save_dir")) pcSaveDir = resp.optString("save_dir", "");
                     if (resp.has("folder_rules")) {
                         JSONArray ra = resp.optJSONArray("folder_rules");
@@ -1940,7 +2599,10 @@ public class DropLaneService extends Service {
                 }
                 broadcastState(true);
             } catch (Exception e) {
+                recordError(describeException(e));
                 sendToast("Could not reach PC");
+            } finally {
+                if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
             }
         });
     }
@@ -1952,8 +2614,10 @@ public class DropLaneService extends Service {
     public void sendPowerAction(String action, int minutes) {
         if (pcUrl.isEmpty()) { sendToast("Connect to PC first"); return; }
         ioPool.execute(() -> {
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/power").openConnection();
+                c = (HttpURLConnection) new URL(pcUrl + "/api/power").openConnection();
+                configureTimeouts(c, 5000, 10000);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
@@ -1967,6 +2631,11 @@ public class DropLaneService extends Service {
                 int code = c.getResponseCode();
                 InputStream es = code >= 400 ? c.getErrorStream() : c.getInputStream();
                 JSONObject resp = new JSONObject(readAllText(es));
+                if (code >= 400) {
+                    recordError(describeHttpError(code));
+                } else {
+                    clearError();
+                }
                 if (code < 400 && resp.has("shutdown_at_ms")) {
                     shutdownAtMs = resp.isNull("shutdown_at_ms") ? 0L : resp.optLong("shutdown_at_ms", 0L);
                     broadcastState(true);
@@ -1977,7 +2646,10 @@ public class DropLaneService extends Service {
                 }
                 sendToast(resp.optString(code >= 400 ? "error" : "message", code >= 400 ? "Permission not granted" : "Done"));
             } catch (Exception e) {
+                recordError(describeException(e));
                 sendToast("Failed");
+            } finally {
+                if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
             }
         });
     }
@@ -2350,8 +3022,10 @@ public class DropLaneService extends Service {
         broadcastState(true);
         if (!pcUrl.isEmpty()) {
             ioPool.execute(() -> {
+                HttpURLConnection c = null;
                 try {
-                    HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/phone/camera-sync").openConnection();
+                    c = (HttpURLConnection) new URL(pcUrl + "/api/phone/camera-sync").openConnection();
+                    configureTimeouts(c, 5000, 10000);
                     c.setRequestMethod("POST");
                     c.setDoOutput(true);
                     c.setRequestProperty("Content-Type", "application/json");
@@ -2360,8 +3034,12 @@ public class DropLaneService extends Service {
                     j.put("enabled", en);
                     j.put("device_id", deviceId);
                     try (OutputStream os = c.getOutputStream()) { os.write(j.toString().getBytes(StandardCharsets.UTF_8)); }
-                    c.getResponseCode();
-                } catch (Exception ignored) {}
+                    checkResponseOk(c);
+                } catch (Exception e) {
+                    recordError(describeException(e));
+                } finally {
+                    if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
+                }
             });
         }
     }
@@ -2421,10 +3099,10 @@ public class DropLaneService extends Service {
         lastBattChg = charging;
         lastBattSentMs = now;
         ioPool.execute(() -> {
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/phone/battery").openConnection();
-                c.setConnectTimeout(3000);
-                c.setReadTimeout(3000);
+                c = (HttpURLConnection) new URL(pcUrl + "/api/phone/battery").openConnection();
+                configureTimeouts(c, 5000, 10000);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
@@ -2436,8 +3114,12 @@ public class DropLaneService extends Service {
                 try (OutputStream os = c.getOutputStream()) {
                     os.write(b.toString().getBytes(StandardCharsets.UTF_8));
                 }
-                c.getResponseCode();
-            } catch (Exception ignored) {}
+                checkResponseOk(c);
+            } catch (Exception e) {
+                recordError(describeException(e));
+            } finally {
+                if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
+            }
         });
     }
 
@@ -2636,10 +3318,10 @@ public class DropLaneService extends Service {
         pcVolumePct = Math.max(0, Math.min(100, level));
         if (muted != null) pcVolumeMuted = muted;
         ioPool.execute(() -> {
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/audio/volume").openConnection();
-                c.setConnectTimeout(3000);
-                c.setReadTimeout(3000);
+                c = (HttpURLConnection) new URL(pcUrl + "/api/audio/volume").openConnection();
+                configureTimeouts(c, 5000, 10000);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
@@ -2650,31 +3332,39 @@ public class DropLaneService extends Service {
                 try (OutputStream os = c.getOutputStream()) {
                     os.write(b.toString().getBytes(StandardCharsets.UTF_8));
                 }
-                if (c.getResponseCode() == 200) {
+                if (checkResponseOk(c)) {
                     JSONObject r = new JSONObject(readAllText(c.getInputStream()));
                     pcVolumePct = r.optInt("level", pcVolumePct);
                     pcVolumeMuted = r.optBoolean("muted", pcVolumeMuted);
                     broadcastState(true);
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                recordError(describeException(e));
+            } finally {
+                if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
+            }
         });
     }
 
     public void refreshPcVolume() {
         if (pcUrl == null || pcUrl.isEmpty()) return;
         ioPool.execute(() -> {
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/audio/volume").openConnection();
-                c.setConnectTimeout(3000);
-                c.setReadTimeout(3000);
+                c = (HttpURLConnection) new URL(pcUrl + "/api/audio/volume").openConnection();
+                configureTimeouts(c, 5000, 10000);
                 applyAuth(c);
-                if (c.getResponseCode() == 200) {
+                if (checkResponseOk(c)) {
                     JSONObject r = new JSONObject(readAllText(c.getInputStream()));
                     pcVolumePct = r.optInt("level", pcVolumePct);
                     pcVolumeMuted = r.optBoolean("muted", pcVolumeMuted);
                     broadcastState(true);
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                recordError(describeException(e));
+            } finally {
+                if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
+            }
         });
     }
 
@@ -2695,10 +3385,10 @@ public class DropLaneService extends Service {
     public void sendMediaAction(String action) {
         if (pcUrl == null || pcUrl.isEmpty()) { sendToast("Connect to PC first"); return; }
         ioPool.execute(() -> {
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(pcUrl + "/api/media/control").openConnection();
-                c.setConnectTimeout(4000);
-                c.setReadTimeout(4000);
+                c = (HttpURLConnection) new URL(pcUrl + "/api/media/control").openConnection();
+                configureTimeouts(c, 5000, 10000);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json");
@@ -2708,9 +3398,12 @@ public class DropLaneService extends Service {
                 try (OutputStream os = c.getOutputStream()) {
                     os.write(b.toString().getBytes(StandardCharsets.UTF_8));
                 }
-                c.getResponseCode();
+                if (!checkResponseOk(c)) sendToast("Media control failed: " + lastError);
             } catch (Exception e) {
+                recordError(describeException(e));
                 sendToast("PC unreachable");
+            } finally {
+                if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
             }
         });
     }
@@ -2770,20 +3463,26 @@ public class DropLaneService extends Service {
             } finally {
                 c.close();
             }
-            HttpURLConnection conn = (HttpURLConnection) new URL(pcUrl + "/api/phone/sms-sync").openConnection();
-            conn.setConnectTimeout(6000);
-            conn.setReadTimeout(12000);
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json");
-            applyAuth(conn);
-            JSONObject payload = new JSONObject();
-            payload.put("messages", arr);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(pcUrl + "/api/phone/sms-sync").openConnection();
+                configureTimeouts(conn, 6000, 12000);
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                applyAuth(conn);
+                JSONObject payload = new JSONObject();
+                payload.put("messages", arr);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                checkResponseOk(conn);
+            } finally {
+                if (conn != null) { try { conn.disconnect(); } catch (Exception ignored) {} }
             }
-            conn.getResponseCode();
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            recordError(describeException(e));
+        }
     }
 
     private void acquireIdleAndMulticastLocks() {

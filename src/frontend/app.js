@@ -1212,6 +1212,40 @@
         appendRichMarkdownText(bubble, c.text || "");
       }
 
+      const itemUrls = (!c.media_url && c.text) ? extractUrls(c.text) : [];
+      if (itemUrls.length > 0) {
+        const primaryUrl = itemUrls[0].replace(/[.,;!?]+$/, "");
+        const actionsRow = document.createElement("div");
+        actionsRow.className = "chat-link-actions";
+        actionsRow.style.cssText = "display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;";
+
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "btn-pill btn-soft btn-xs";
+        openBtn.textContent = "Open";
+        openBtn.title = primaryUrl;
+        openBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openLinkSafely(primaryUrl);
+        });
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn-pill btn-soft btn-xs";
+        copyBtn.textContent = "Copy";
+        copyBtn.title = "Copy link";
+        copyBtn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          await copyTextSafe(primaryUrl);
+          copyBtn.textContent = "Copied";
+          setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+        });
+
+        actionsRow.appendChild(openBtn);
+        actionsRow.appendChild(copyBtn);
+        bubble.appendChild(actionsRow);
+      }
+
       if (c.pinned) {
         const pinTag = document.createElement("span");
         pinTag.className = "chat-pin-indicator";

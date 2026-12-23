@@ -98,6 +98,9 @@ public class MainActivity extends Activity {
     private boolean recvSelectMode = false;
     private final java.util.LinkedHashSet<String> recvSelectedPaths = new java.util.LinkedHashSet<>();
     private TextView stopRingBanner;
+    private LinearLayout clipLinkBar;
+    private TextView clipLinkPreview;
+    private String pendingClipBarUrl = "";
     private FrameLayout contentHost;
     private Button navSend, navRecv, navChat, navSettings;
     private ScrollView sendView, recvView, settingsView;
@@ -180,6 +183,30 @@ public class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         if (DropLaneService.getInstance() == null) ensureServiceStarted();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) return;
+        try {
+            boolean detectOn = getSharedPreferences("droplane", MODE_PRIVATE).getBoolean("detect_copied_links", true);
+            if (!detectOn) return;
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) return;
+            ClipData cd = cm.getPrimaryClip();
+            if (cd == null || cd.getItemCount() <= 0) return;
+            CharSequence raw = cd.getItemAt(0).coerceToText(this);
+            if (raw == null) return;
+            String url = DropLaneService.extractFirstUrl(raw.toString());
+            if (url == null || url.equals(DropLaneService.lastDetectedClip) || DropLaneService.isOwnClipText(url)) return;
+            DropLaneService.lastDetectedClip = url;
+            pendingClipBarUrl = url;
+            if (clipLinkPreview != null && clipLinkBar != null) {
+                clipLinkPreview.setText("Copied link: " + DropLaneService.shortUrlPreview(url));
+                clipLinkBar.setVisibility(View.VISIBLE);
+            }
+        } catch (Exception ignored) {}
     }
 
     @Override
@@ -353,11 +380,35 @@ public class MainActivity extends Activity {
         if (Intent.ACTION_SEND.equals(act)) {
             Uri u = intent.getParcelableExtra(Intent.EXTRA_STREAM);
             if (u != null) uris.add(u);
+            String subj = intent.getStringExtra(Intent.EXTRA_SUBJECT);
             String txt = intent.getStringExtra(Intent.EXTRA_TEXT);
+            if (subj != null && !subj.trim().isEmpty()) {
+                String cleanSubj = subj.trim();
+                if (txt == null || txt.trim().isEmpty()) {
+                    txt = cleanSubj;
+                } else if (!txt.contains(cleanSubj)) {
+                    txt = cleanSubj + "\n" + txt;
+                }
+            }
+            if ((txt == null || txt.trim().isEmpty()) && uris.isEmpty()) {
+                try {
+                    ClipData cd = intent.getClipData();
+                    if (cd != null && cd.getItemCount() > 0) {
+                        CharSequence cs = cd.getItemAt(0).coerceToText(this);
+                        if (cs != null && cs.toString().trim().length() > 0) {
+                            txt = cs.toString();
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
             if (txt != null && !txt.trim().isEmpty()) {
                 DropLaneService svc = DropLaneService.getInstance();
-                if (svc != null) svc.sendChatMessage(txt);
-                Toast.makeText(this, "Sent text to PC", Toast.LENGTH_SHORT).show();
+                if (svc != null) {
+                    svc.sendChatMessage(txt);
+                } else {
+                    DropLaneService.savePendingText(this, txt);
+                    Toast.makeText(this, "PC offline — saved to send later", Toast.LENGTH_SHORT).show();
+                }
             }
         } else if (Intent.ACTION_SEND_MULTIPLE.equals(act)) {
             ArrayList<Uri> list = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
@@ -365,14 +416,78 @@ public class MainActivity extends Activity {
         }
         if (!uris.isEmpty()) {
             activeTab = "send";
+            List<Uri> safeUris = new ArrayList<>();
+            for (Uri u : uris) {
+                safeUris.add(persistOrCacheSharedUri(u));
+            }
             DropLaneService svc = DropLaneService.getInstance();
-            if (svc != null) svc.enqueueUris(uris);
+            if (svc != null) svc.enqueueUris(safeUris);
             else {
                 contentHost.postDelayed(() -> {
                     DropLaneService s2 = DropLaneService.getInstance();
-                    if (s2 != null) s2.enqueueUris(uris);
+                    if (s2 != null) {
+                        s2.enqueueUris(safeUris);
+                    } else {
+                        for (Uri u : safeUris) DropLaneService.savePendingFileUri(MainActivity.this, u, null);
+                        Toast.makeText(MainActivity.this, "PC offline — saved to send later", Toast.LENGTH_SHORT).show();
+                        refreshUi();
+                    }
                 }, 400);
             }
+        }
+    }
+
+    private Uri persistOrCacheSharedUri(Uri uri) {
+        if (uri == null || !"content".equalsIgnoreCase(uri.getScheme())) return uri;
+        try {
+            getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            return uri;
+        } catch (Exception ignored) {}
+        try {
+            String name = "shared_" + System.currentTimeMillis();
+            long size = -1;
+            try (android.database.Cursor c = getContentResolver().query(
+                    uri,
+                    new String[]{android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE},
+                    null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    int ni = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                    if (ni >= 0 && !c.isNull(ni)) {
+                        String dn = c.getString(ni);
+                        if (dn != null && !dn.trim().isEmpty()) name = dn.trim();
+                    }
+                    int si = c.getColumnIndex(android.provider.OpenableColumns.SIZE);
+                    if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
+                }
+            } catch (Exception ignored) {}
+            if (size > 50L * 1024 * 1024) return uri;
+            File dir = new File(getCacheDir(), "outbox");
+            if (!dir.exists()) dir.mkdirs();
+            String safeName = name.replaceAll("[^A-Za-z0-9._-]", "_");
+            File dest = new File(dir, System.currentTimeMillis() + "_" + safeName);
+            try (InputStream is = getContentResolver().openInputStream(uri);
+                 java.io.FileOutputStream fos = new java.io.FileOutputStream(dest)) {
+                if (is == null) {
+                    dest.delete();
+                    return uri;
+                }
+                byte[] buf = new byte[65536];
+                int n;
+                long total = 0;
+                while ((n = is.read(buf)) > 0) {
+                    total += n;
+                    if (total > 50L * 1024 * 1024) {
+                        fos.close();
+                        dest.delete();
+                        return uri;
+                    }
+                    fos.write(buf, 0, n);
+                }
+                fos.flush();
+                return Uri.fromFile(dest);
+            }
+        } catch (Exception ignored) {
+            return uri;
         }
     }
 
@@ -466,6 +581,60 @@ public class MainActivity extends Activity {
             if (s != null) s.stopFindMyPhone();
         });
         root.addView(stopRingBanner, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Compact Copied-Link Bar (shown when a new URL is detected on app open)
+        clipLinkBar = new LinearLayout(this);
+        clipLinkBar.setOrientation(LinearLayout.HORIZONTAL);
+        clipLinkBar.setGravity(Gravity.CENTER_VERTICAL);
+        clipLinkBar.setBackgroundColor(COL_ACCENT_SOFT);
+        clipLinkBar.setPadding(dp(12), dp(8), dp(10), dp(8));
+        clipLinkBar.setVisibility(View.GONE);
+
+        clipLinkPreview = new TextView(this);
+        clipLinkPreview.setTextColor(COL_TEXT);
+        clipLinkPreview.setTextSize(12f);
+        clipLinkPreview.setTypeface(null, Typeface.BOLD);
+        clipLinkPreview.setSingleLine(true);
+        clipLinkPreview.setEllipsize(TextUtils.TruncateAt.END);
+        clipLinkBar.addView(clipLinkPreview, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView clipSendBtn = new TextView(this);
+        clipSendBtn.setText("Send to PC");
+        clipSendBtn.setTextColor(Color.WHITE);
+        clipSendBtn.setTextSize(11.5f);
+        clipSendBtn.setTypeface(null, Typeface.BOLD);
+        clipSendBtn.setBackground(roundRect(COL_ACCENT, 0, 12));
+        clipSendBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+        clipSendBtn.setOnClickListener(v -> {
+            String url = pendingClipBarUrl;
+            pendingClipBarUrl = "";
+            clipLinkBar.setVisibility(View.GONE);
+            if (url != null && !url.isEmpty()) {
+                DropLaneService s = DropLaneService.getInstance();
+                if (s != null) s.sendChatMessage(url);
+                else {
+                    DropLaneService.savePendingText(this, url);
+                    Toast.makeText(this, "PC offline — saved to send later", Toast.LENGTH_SHORT).show();
+                    refreshUi();
+                }
+            }
+        });
+        LinearLayout.LayoutParams csbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        csbLp.leftMargin = dp(8);
+        clipLinkBar.addView(clipSendBtn, csbLp);
+
+        TextView clipDismissBtn = new TextView(this);
+        clipDismissBtn.setText("✕");
+        clipDismissBtn.setTextColor(COL_MUTED);
+        clipDismissBtn.setTextSize(13f);
+        clipDismissBtn.setTypeface(null, Typeface.BOLD);
+        clipDismissBtn.setPadding(dp(8), dp(4), dp(4), dp(4));
+        clipDismissBtn.setOnClickListener(v -> {
+            pendingClipBarUrl = "";
+            clipLinkBar.setVisibility(View.GONE);
+        });
+        clipLinkBar.addView(clipDismissBtn);
+        root.addView(clipLinkBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         View topDiv = new View(this);
         topDiv.setBackgroundColor(COL_BORDER);
@@ -784,6 +953,47 @@ public class MainActivity extends Activity {
 
     private void renderSendTab() {
         sendBody.removeAllViews();
+
+        int pendingOutbox = DropLaneService.getPendingOutboxCount(this);
+        if (pendingOutbox > 0) {
+            LinearLayout outboxBar = new LinearLayout(this);
+            outboxBar.setOrientation(LinearLayout.HORIZONTAL);
+            outboxBar.setGravity(Gravity.CENTER_VERTICAL);
+            outboxBar.setBackground(roundRect(COL_WARN_SOFT, COL_WARN, 14));
+            outboxBar.setPadding(dp(12), dp(9), dp(12), dp(9));
+            LinearLayout.LayoutParams obLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            obLp.bottomMargin = dp(10);
+
+            TextView obTxt = new TextView(this);
+            obTxt.setText(pendingOutbox + " item(s) waiting for PC");
+            obTxt.setTextColor(COL_TEXT);
+            obTxt.setTextSize(12.5f);
+            obTxt.setTypeface(null, Typeface.BOLD);
+            outboxBar.addView(obTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView obBtn = new TextView(this);
+            obBtn.setText("Send now");
+            obBtn.setTextColor(Color.WHITE);
+            obBtn.setTextSize(11.5f);
+            obBtn.setTypeface(null, Typeface.BOLD);
+            obBtn.setBackground(roundRect(COL_WARN, 0, 12));
+            obBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+            obBtn.setOnClickListener(v -> {
+                DropLaneService s = DropLaneService.getInstance();
+                if (s != null) {
+                    s.flushOutboxNow();
+                    Toast.makeText(this, "Sending queued items...", Toast.LENGTH_SHORT).show();
+                } else {
+                    ensureServiceStarted();
+                    contentHost.postDelayed(() -> {
+                        DropLaneService s2 = DropLaneService.getInstance();
+                        if (s2 != null) s2.flushOutboxNow();
+                    }, 500);
+                }
+            });
+            outboxBar.addView(obBtn);
+            sendBody.addView(outboxBar, obLp);
+        }
 
         List<DropLaneService.TransferEntry> items;
         synchronized (DropLaneService.sendList) { items = new ArrayList<>(DropLaneService.sendList); }
@@ -1622,6 +1832,25 @@ public class MainActivity extends Activity {
         }));
         prefCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
 
+        boolean detectLinks = sp.getBoolean("detect_copied_links", true);
+        prefCard.addView(makePrefRow(
+            "Detect Copied Links",
+            "Show quick Send to PC popup when you copy a URL (background on Android 9 / on open for Android 10+)",
+            detectLinks ? "ON" : "OFF",
+            detectLinks,
+            v -> {
+                boolean next = !sp.getBoolean("detect_copied_links", true);
+                DropLaneService s = DropLaneService.getInstance();
+                if (s != null) s.setDetectCopiedLinks(next);
+                else {
+                    sp.edit().putBoolean("detect_copied_links", next).apply();
+                    DropLaneService.detectCopiedLinks = next;
+                }
+                renderSettingsTab();
+            }
+        ));
+        prefCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
         boolean mirrorOn = DropLaneNotifService.isEnabled(this);
         prefCard.addView(makePrefRow("Message Mirror", "Show SMS & app alerts on PC", mirrorOn ? "ON" : "Setup", mirrorOn, v -> {
             try {
@@ -1664,6 +1893,24 @@ public class MainActivity extends Activity {
             } else {
                 Toast.makeText(this, "Background sync is already enabled", Toast.LENGTH_SHORT).show();
             }
+        }));
+        prefCard.addView(makeDivider(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        String testSub = (DropLaneService.lastError != null && !DropLaneService.lastError.isEmpty())
+            ? ("Last error: " + DropLaneService.lastError)
+            : "Check PC reachability and latency";
+        prefCard.addView(makePrefRow("Test Connection", testSub, "Test", false, v -> {
+            Toast.makeText(this, "Testing connection...", Toast.LENGTH_SHORT).show();
+            final String url = sp.getString("pc_url", DropLaneService.pcUrl);
+            final String did = sp.getString("device_id", DropLaneService.deviceId);
+            final String tok = sp.getString("auth_token", DropLaneService.authToken);
+            new Thread(() -> {
+                final String result = DropLaneService.testConnection(MainActivity.this, url, did, tok);
+                runOnUiThread(() -> {
+                    Toast.makeText(MainActivity.this, result, Toast.LENGTH_LONG).show();
+                    if ("settings".equals(activeTab)) renderSettingsTab();
+                });
+            }).start();
         }));
         settingsBody.addView(prefCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -3412,8 +3659,13 @@ public class MainActivity extends Activity {
             CharSequence txt = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
             if (txt != null && txt.length() > 0) {
                 DropLaneService s = DropLaneService.getInstance();
-                if (s != null) s.sendChatMessage(txt.toString());
-                Toast.makeText(this, "Sent to Chat", Toast.LENGTH_SHORT).show();
+                if (s != null) {
+                    s.sendChatMessage(txt.toString());
+                } else {
+                    DropLaneService.savePendingText(this, txt.toString());
+                    Toast.makeText(this, "PC offline — saved to send later", Toast.LENGTH_SHORT).show();
+                    refreshUi();
+                }
                 return;
             }
         }
