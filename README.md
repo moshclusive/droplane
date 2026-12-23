@@ -126,7 +126,7 @@ DropLane only asks for a permission when you use the feature that needs it. If y
 See [BUILDING.md](BUILDING.md) for full instructions. In short:
 
 - **PC app (Rust + WebView2):** install Rust, then run `cargo build --release` on Windows.
-- **Android app (Java):** use `build-android.bat` on Windows or `build-android.sh` on Linux, with the Android SDK build tools installed. Sign the APK with your own keystore. Never commit a keystore or its password.
+- **Android app (Java):** build with the Android SDK command line tools, see BUILDING.md. Sign the APK with your own keystore. Never commit a keystore or its password.
 
 ---
 
