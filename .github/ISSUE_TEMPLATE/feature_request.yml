@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a new feature for DropLane
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: feature
+    attributes:
+      label: What feature do you want?
+      description: Describe the feature clearly.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why do you need it?
+      description: What problem would it solve for you?
+    validations:
+      required: true
+  - type: dropdown
+    id: device
+    attributes:
+      label: Where should it work?
+      options:
+        - PC
+        - Android phone
+        - Both
